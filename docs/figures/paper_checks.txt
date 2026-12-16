@@ -1,0 +1,32 @@
+== Eq. 18: temperature noise = sigma / (A * |2 pi gamma_bar alpha B0 TE|)
+   paper: phase noise sigma/A.  we find: measured / predicted = 0.977 (median over 6483 pixels, 10-90%: 0.84-1.12)
+   WM : signal/noise  48.5 -> temperature noise 0.12 degC (predicted 0.13)
+   GM : signal/noise  39.4 -> temperature noise 0.15 degC (predicted 0.16)
+   CSF: signal/noise  22.5 -> temperature noise 0.27 degC (predicted 0.28)
+
+== Eq. 19: SNR of the phase difference ~ TE exp(-TE/T2*) -> best TE = T2*
+   (TR fixed at 110 ms so only TE changes, as in the paper's derivation; same noise level)
+   TE   5 ms: temperature noise WM 0.486, GM 0.537 degC
+   TE  10 ms: temperature noise WM 0.267, GM 0.293 degC
+   TE  15 ms: temperature noise WM 0.196, GM 0.209 degC
+   TE  20 ms: temperature noise WM 0.161, GM 0.169 degC
+   TE  30 ms: temperature noise WM 0.129, GM 0.132 degC
+   TE  40 ms: temperature noise WM 0.116, GM 0.116 degC
+   TE  50 ms: temperature noise WM 0.112, GM 0.108 degC
+   TE  60 ms: temperature noise WM 0.113, GM 0.105 degC
+   TE  70 ms: temperature noise WM 0.117, GM 0.104 degC
+   TE  80 ms: temperature noise WM 0.123, GM 0.107 degC
+   TE 100 ms: temperature noise WM 0.143, GM 0.116 degC
+   paper: best TE = T2* = 53 ms for WM.  we find: best TE ~ 54 ms
+   paper: best TE = T2* = 66 ms for GM.  we find: best TE ~ 66 ms
+   at TE 20 ms the WM noise is 1.44x the best possible (but TE = 53 ms needs TR >= ~62 ms -> 6.4 s per image instead of 3 s)
+
+== p. 12: partial volume with fat -> over- or underestimation depending on TE
+   TE 18.85 ms (fat-water phase  66.5 deg): +10 degC everywhere -> water pixels within 4 mm of fat: median error -0.71 degC, 26% overestimate, p5..p95 -5.54..+0.66; > 10 mm from fat: p95 |err| 0.37
+   TE 20.00 ms (fat-water phase 246.2 deg): +10 degC everywhere -> water pixels within 4 mm of fat: median error +0.15 degC, 55% overestimate, p5..p95 -26.89..+7.38; > 10 mm from fat: p95 |err| 0.50
+   paper: over- or underestimation depending on TE.  we find: the typical error next to fat changes sign between TE 18.85 and 20.0 ms (half a fat-water cycle apart): median -0.71 vs +0.15 degC
+
+== p. 9: alpha = -0.009 .. -0.01 ppm/degC in tissue
+   data made with alpha -0.01, recon with -0.01: peak 64.1 degC (true 65.0), ablation 21 px (true 21)
+   data made with alpha -0.01, recon with -0.009: peak 67.1 degC (true 65.0), ablation 22 px (true 21)
+   paper: alpha is -0.009 to -0.01 (10%).  we find: the peak rise changes by +11% (27.1 -> 30.1 degC), the ablation zone by +1 px of 21: the zone edge is steep for this focus, so the size is robust while the peak temperature is not

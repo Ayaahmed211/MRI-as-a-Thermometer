@@ -1,6 +1,6 @@
 """MRI scanner simulation and pipeline Stage 3 driver (Member 3).
 
-Three simulators, chosen with `simulator:` in the config:
+Four simulators, chosen with `simulator:` in the config:
 - "koma"     : KomaMRI.jl (Julia) runs the PyPulseq .seq file (Bloch simulation).
 - "bloch"    : mri/bloch_sim.py runs the same .seq file in Python (Bloch,
                isochromats spread through the slice so spoiling works).
@@ -9,6 +9,10 @@ Three simulators, chosen with `simulator:` in the config:
                chemical-shift displacement). Fast, for large parameter sweeps.
                Checked against "bloch": the temperature from the phase
                difference agrees within about 0.04 degC (validate_mri.py).
+- "fine"     : mri/fine_sim.py. The 0.5 mm brain with 3 T tissue values, sampled in the
+               2 mm k-space with real readout timing (partial volume, fat shift), lines
+               acquired at their own times (heating and motion during the image), tissue
+               steady states from the Bloch simulation of the .seq. A few s per frame.
 
 Common to all: true temperature -> PRF frequency shift, static B0 error, drift,
 breathing motion, noise added to k-space afterwards, outputs in kspace.h5 / .npy.
@@ -219,8 +223,8 @@ def run_mri_simulation(
     b0_moves = bool(scan_cfg.get("b0_moves_with_tissue", True))
     breathing_period_s = float(scan_cfg.get("breathing_period_s", 4.0))
 
-    if engine not in ("bloch", "analytic"):
-        raise ValueError(f"engine must be 'bloch' or 'analytic', got {engine!r}")
+    if engine not in ("bloch", "analytic", "fine"):
+        raise ValueError(f"engine must be 'bloch', 'analytic' or 'fine', got {engine!r}")
     spins_z = int(cfg.get("spins_per_voxel", 256))
     print(f"  Python simulator: {engine}" + (f" ({spins_z} spins/voxel)" if engine == "bloch" else ""))
     print(f"  Simulating {num_frames} acquisition frames (1 baseline + {num_frames - 1} dynamic)...")
@@ -251,6 +255,8 @@ def run_mri_simulation(
         )
 
         # Simulate scanner signal acquisition
+        if engine == "fine":                      # done below, line by line in time
+            return None, None, df_heat, df_total
         if engine == "bloch":
             k_clean = simulate_sequence(phantom_current, df_total, seq, seq_meta, spins_z=spins_z)
             img_clean = kspace_to_image(k_clean)
@@ -281,8 +287,21 @@ def run_mri_simulation(
     kspace_lib_clean = np.zeros((n_lib, matrix_y, matrix_x), dtype=complex)
     if n_lib:
         print(f"  Simulating {n_lib} baseline-library frames before heating (t = {t_lib[0]:.0f} .. {t_lib[-1]:.0f} s)...")
-    for j, t_j in enumerate(t_lib):
-        kspace_lib_clean[j] = simulate_at(float(t_j), np.full((matrix_y, matrix_x), 37.0))[0]
+    if engine != "fine":
+        for j, t_j in enumerate(t_lib):
+            kspace_lib_clean[j] = simulate_at(float(t_j), np.full((matrix_y, matrix_x), 37.0))[0]
+    else:
+        from mri.fine_sim import FineScanner, temperature_clock
+        print("  Fine simulator: Bloch steady state per tissue, then 0.5 mm object -> 2 mm k-space ...")
+        scanner = FineScanner(cfg, phantom_base, seq, seq_meta, b0_field, spins_z=spins_z)
+        temp_at = temperature_clock(t_true, temp_true)
+        baseline_37 = lambda t: np.full((matrix_y, matrix_x), 37.0)
+        for k in range(num_frames):
+            # frame 0 is the baseline, acquired before heating starts
+            kspace_clean[k] = scanner.acquire(float(t_true[k]), baseline_37 if k == 0 else temp_at)
+            images_clean[k] = kspace_to_image(kspace_clean[k])
+        for j, t_j in enumerate(t_lib):
+            kspace_lib_clean[j] = scanner.acquire(float(t_j), baseline_37)
 
     # 6. Noise Addition in K-Space (After Simulation)
     snr_req = scan_cfg.get("snr", None)
@@ -332,6 +351,7 @@ def run_mri_simulation(
         # Metadata attributes
         h5f.attrs["simulator"] = (
             f"Python Bloch, runs the .seq file ({spins_z} spins/voxel)" if engine == "bloch"
+            else "Python fine: 0.5 mm object, 3 T values, timed lines, Bloch steady states" if engine == "fine"
             else "Python analytic (Ernst steady state, ideal spoiling)"
         )
         h5f.attrs["sequence"] = seq_meta["sequence_type"]
@@ -480,8 +500,8 @@ def run_mri_stage(cfg: Dict[str, Any], out: Path) -> None:
     preferred_sim = str(cfg.get("simulator", "koma")).lower()
     if preferred_sim == "python":          # old name of the analytic model
         preferred_sim = "analytic"
-    if preferred_sim not in ("koma", "bloch", "analytic"):
-        raise ValueError(f"simulator must be koma, bloch or analytic, got {preferred_sim!r}")
+    if preferred_sim not in ("koma", "bloch", "analytic", "fine"):
+        raise ValueError(f"simulator must be koma, bloch, analytic or fine, got {preferred_sim!r}")
     julia_bin = find_julia_executable() if preferred_sim == "koma" else None
     if preferred_sim == "koma" and julia_bin is None:
         print("  [Note] Julia not found: using the Python Bloch simulator (runs the same .seq file).")
@@ -560,7 +580,7 @@ def run_mri_stage(cfg: Dict[str, Any], out: Path) -> None:
             print("  [Warning] Julia execution exception:", e)
 
     # Python simulators (also the fallback when Koma is unavailable or fails)
-    engine = "analytic" if preferred_sim == "analytic" else "bloch"
+    engine = preferred_sim if preferred_sim in ("analytic", "fine") else "bloch"
     print(f"  Stage 3: Running Python {engine} scanner simulation...")
     run_mri_simulation(cfg, out_dir=out, engine=engine)
 
@@ -571,7 +591,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Block 3: MRI Sequence & Scanner Simulation")
     parser.add_argument("--config", default="configs/baseline.yaml", help="Path to experiment YAML configuration")
     parser.add_argument("--show", action="store_true", help="Display diagnostic preview window")
-    parser.add_argument("--engine", default="bloch", choices=["bloch", "analytic"], help="Python simulator")
+    parser.add_argument("--engine", default="bloch", choices=["bloch", "analytic", "fine"], help="Python simulator")
     args = parser.parse_args()
 
     with open(args.config, encoding="utf-8") as f:

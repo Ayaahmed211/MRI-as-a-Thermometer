@@ -542,12 +542,27 @@ def run_all_tests() -> bool:
             engine_saved = f.attrs.get("simulator", "")
         img_saved = kspace_to_image(k_saved)
         meta_saved = dict(meta_b)
-        _, expect = simulate_frame_signal(ph, zero_df, meta_saved)
+        if "fine" in str(engine_saved):
+            # fine simulator: expected = 3 T Ernst signal of the 0.5 mm object, averaged over
+            # each 2 mm pixel (water only; fat is shifted along the readout)
+            from mri.fine_sim import fine_object
+            ob = fine_object(ph)
+            e1 = np.exp(-meta_saved["TR_s"] / np.maximum(ob["T1"], 1e-4))
+            fa = meta_saved["flip_rad"]
+            sig = np.where(ob["water"], ob["PD"] * np.sin(fa) * (1 - e1) / (1 - np.cos(fa) * e1)
+                           * np.exp(-meta_saved["TE_s"] / np.maximum(ob["T2s"], 1e-4)), 0.0)
+            w = np.array([0.5, 1, 1, 1, 0.5]) / 4
+            expect = ndimage.correlate(sig, np.outer(w, w), mode="constant")[::ob["factor"], ::ob["factor"]]
+        else:
+            _, expect = simulate_frame_signal(ph, zero_df, meta_saved)
         c19 = np.corrcoef(np.abs(img_saved)[water], np.abs(expect)[water])[0, 1]
-        g19 = ghost_ratio(img_saved)
+        # ghosts are measured >= 4 px outside the head: right next to it there is real
+        # signal (fat displaced 1.5 px along the readout, ringing, partial volume)
+        far = ~ndimage.binary_dilation(valid, iterations=4)
+        g19 = np.abs(img_saved)[far].mean() / np.abs(img_saved)[valid].mean()
         print(f"  simulator tag: '{engine_saved}'")
         print(f"  correlation with expected magnitude (water pixels): {c19:.3f} (need > 0.9)")
-        print(f"  ghost ratio: {g19:.3f} (need < 0.15)")
+        print(f"  ghost ratio (>= 4 px outside the head): {g19:.3f} (need < 0.15)")
         t19_pass = (c19 > 0.9) and (g19 < 0.15)
         print(f"  -> Result: {'PASS' if t19_pass else 'FAIL'}")
         all_passed = all_passed and t19_pass

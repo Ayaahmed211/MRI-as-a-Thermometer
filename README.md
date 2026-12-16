@@ -216,16 +216,38 @@ and must be unwrapped.**
 | `simulate_koma.jl` | KomaMRI (Julia): runs the same `.seq` file on the phantom (256 spins per voxel). |
 | `validate_mri.py` | 19 self-tests, see below. |
 
-### Three simulators (`simulator:` in the config)
+### Four simulators (`simulator:` in the config)
 
 | Value | What it is | Use it for |
 |---|---|---|
-| `koma` (default) | KomaMRI Bloch simulation of the `.seq` file. Falls back to `bloch` if Julia is not installed. | the reference run |
+| `fine` (default) | `mri/fine_sim.py`: the 0.5 mm brain with 3 T tissue values, sampled in the 2 mm k-space with the real readout timing; lines acquired at their own times; tissue steady states from the Bloch run of the `.seq`. About 3.5 s per frame. | all experiments |
+| `koma` | KomaMRI Bloch simulation of the `.seq` file. Falls back to `bloch` if Julia is not installed. | sequence-level reference |
 | `bloch` | Python Bloch simulation of the same `.seq` file (`mri/bloch_sim.py`), about 16 s per frame. | the reference run without Julia |
 | `analytic` | Ernst steady-state formula with TE, TR, flip angle only: assumes perfect spoiling, no gradients, so no chemical-shift displacement of fat. Very fast. | large parameter sweeps |
 
 The analytic model was checked against `bloch` (Test 17): magnitude correlation 0.999 and the
 temperature from the phase difference agrees within 0.02 degC.
+
+#### Why the `fine` simulator (and what it adds)
+
+The other three simulate the 2 mm phantom, where every pixel is one pure tissue, with the
+1.5 T values of the KomaMRI phantom. That made the images look like blocks and the results
+too good ("inverse crime": data made and reconstructed on the same grid with the same model).
+`fine` keeps the scanner and the sequence the same but makes the object realistic:
+
+| Effect | How | Seen in |
+|---|---|---|
+| Partial volume, finite resolution | 0.5 mm object (`phantom/brain_labels_fine.npz`, BrainWeb labels from KomaMRI's `brain2D.mat`; `phantom/make_phantom_fine.py` checks it lines up exactly with `phantom.npz`), only the 2 mm k-space is sampled | smooth edges; peak temperature measured 27.1 instead of 28.0 degC |
+| Fat shift | every sample at its own readout time; fat at -3.4 ppm = -434 Hz at 3 T, pixel bandwidth 291 Hz -> 1.5 pixels | bright scalp fat ring displaced along x |
+| Fat leaking into water pixels | the PSF of the bright fat reaches nearby pixels | temperature errors next to fat (paper p. 12) |
+| Heating and motion during the image | groups of 4 k-space lines (0.12 s) get their own time | slight lag of the curve during heating |
+| 3 T relaxation | WM/GM/muscle T1, T2: Stanisz 2005; WM/GM T2*: Peters 2007; fat: Gold 2004; CSF T1 4 s | T1 contrast; best TE = T2* |
+| Imperfect RF spoiling | steady state of each tissue from the Bloch run of the `.seq` (one voxel, 256 spins) | tissue phase up to +1.3 degC-equivalent in CSF; signal 0.92 x Ernst |
+
+`python -m mri.validate_fine` (6 checks): the image lands on the phantom grid (corr 0.98, shift
+0.00 px); uniform +10 degC without fat gives 10.000 (p95 error 0.03 degC); with fat the error next
+to fat is present (p95 0.34 degC); fat displaced by 1.50 px (expected 1.49); a 0.54 px motion is
+measured as 0.55 px (no snapping to whole pixels); repeatable.
 
 ### Why spoiling needs many spins per voxel, and why dummy scans
 
@@ -301,46 +323,86 @@ all of these on synthetic images with a known answer (8 checks).
 Outputs in `results/<name>/`: `temp_est.npy` (degC, 37 outside the mask), `dT_est.npy` (NaN outside
 the mask), `cem43_est.npy`, `ablation_est.npy`, `recon_mask.npy`, `recon_preview.png`.
 
-First results (Python Bloch data, SNR 50, 3 T, TE 20 ms; RMSE over all frames in the tumor):
+Results (`simulator: fine`, SNR 50, 3 T, TE 20 ms; RMSE over all frames in the tumor; in brackets
+the earlier 2 mm Bloch data, which was too optimistic):
 
 | Scenario | Unwrap / drift | RMSE tumor | Bias unheated | Precision unheated | Ablation (est vs true px) |
 |---|---|---|---|---|---|
-| baseline | none / none | 12.97 degC | 0.00 | 0.23 degC | 21 vs 21 |
-| baseline | temporal / plane | 0.28 degC | 0.00 | 0.23 degC | 21 vs 21 |
-| narrow_focus | temporal / plane | 0.30 degC | 0.00 | 0.23 degC | 9 vs 9 (under-treated tumor seen) |
-| mild | temporal / plane | 0.19 degC | 0.00 | 0.23 degC | 0 vs 0 |
-| drift 0.02 Hz/s | temporal / none | 1.04 degC | -0.94 degC | 0.61 degC | 19 vs 21 |
-| drift 0.02 Hz/s | temporal / plane | 0.27 degC | 0.00 | 0.24 degC | 21 vs 21 |
-| motion 2 mm | temporal / plane | 1.96 degC | 0.00 | 3.16 degC | 200 vs 21 |
+| baseline | none / none | 12.40 (12.97) degC | 0.00 | 0.26 degC | 21 vs 21 |
+| baseline | temporal / plane | 0.42 (0.28) degC | 0.00 | 0.26 (0.23) degC | 21 vs 21 |
+| narrow_focus | temporal / plane | 0.49 (0.30) degC | 0.00 | 0.26 degC | 9 vs 9 (under-treated tumor seen) |
+| mild | temporal / plane | 0.20 (0.19) degC | 0.00 | 0.26 degC | 0 vs 0 |
+| deep_wm | temporal / plane | 0.41 (0.28) degC | 0.00 | 0.26 degC | 21 vs 21 |
+| drift 0.02 Hz/s | temporal / none | 1.31 (1.04) degC | -0.94 degC | 0.61 degC | 18 vs 21 |
+| drift 0.02 Hz/s | temporal / plane | 0.42 (0.27) degC | 0.00 | 0.26 degC | 21 vs 21 |
+
+With the realistic object the peak is measured slightly low (27.1 instead of 28.0 degC at
+t = 60 s): the 2 mm voxel averages the peak with its surroundings, and the temperature rises
+during the 3 s image.
 
 Motion correction, `configs/head_motion.yaml` (2 mm head motion, period 4.4 s, field fixed in the
-scanner, 10-image library; Python Bloch data). One step added per row; error over unheated tissue:
+scanner, 10-image library). One step added per row; error over unheated tissue. With `fine` the
+head also moves DURING each image (not only between images):
 
-| Method | RMSE tumor | median / p95 error unheated | Pixels monitored | Ablation est vs true (false in brain / scalp) |
+| Method | RMSE tumor | median / p95 error unheated | Pixels monitored | Ablation est vs true (false in brain / outside; missed) |
 |---|---|---|---|---|
-| 1. single baseline, temporal unwrap (old) | 1.97 | 0.16 / 1.30 | 6262 | 250 vs 21 (139 / 90) |
-| 2. + spatial unwrap | 1.97 | 0.16 / 1.19 | 6262 | 509 vs 21 (191 / 297) |
-| 3. + registration | 0.68 | 0.15 / 0.89 | 5901 | 236 vs 21 (46 / 169) |
-| 4. + magnitude check, fat margin | 0.65 | 0.12 / 0.43 | 4641 | 44 vs 21 (16 / 7) |
-| 5. **multi-baseline** + 2, 3, 4 (config default) | 0.65 | 0.12 / 0.44 | 5201 | **21 vs 21 (0 / 0)** |
-| 6. referenceless + 3 | 0.68 | 0.14 / 1.28 | 886 | 21 vs 21 (0 / 0) |
-| 7. referenceless + 3, 4 | 0.64 | 0.13 / 1.25 | 886 | 21 vs 21 (0 / 0) |
+| 1. single baseline, temporal unwrap (old) | 1.84 | 0.55 / 9.94 | 6876 | 243 vs 21 (14 / 208) |
+| 2. + spatial unwrap | 1.84 | 0.54 / 6.75 | 6876 | 613 vs 21 (108 / 484) |
+| 3. + registration | 1.07 | 0.43 / 4.99 | 6559 | 513 vs 21 (118 / 374) |
+| 4. + magnitude check, fat margin | 1.51 | 0.31 / 2.47 | 4318 | 201 vs 21 (29 / 154) |
+| 5. **multi-baseline** + 2, 3, 4 (config default) | 1.49 | **0.15 / 0.95** | 5637 | **21 vs 21 (0 / 3; 3 missed)** |
+| 6. referenceless + 3 | 1.28 | 0.27 / 1.39 | 889 | 21 vs 21 (0 / 0) |
+| 7. referenceless + 3, 4 | 1.70 | 0.26 / 1.32 | 889 | 21 vs 21 (0 / 0) |
 
 What this shows:
 - Temporal unwrapping is wrong with motion (a pixel's tissue changes between frames, the jumps
   add up as false 2 pi steps): use spatial unwrapping.
-- Registration is the biggest single gain: without it the dose is added up in the wrong tissue.
-- Single baseline still leaves false ablation (pixels where other tissue moved in); the
-  multi-baseline library removes it and keeps more pixels usable (5201 vs 4641).
-- Referenceless needs no baseline and gets the ablation right, but only near the target, and its
-  error is larger in CSF: at 37 degC the Bloch images show a +1.1 degC phase offset in CSF that is
-  not smooth, so the polynomial cannot remove it (the analytic model does not have this offset).
-- Remaining limit: tumor RMSE 0.65 vs 0.28 without motion. Registration is 0.22 px off (rms),
-  always toward a whole pixel, because the simulator moves the 2 mm phantom with linear
-  interpolation (`shift_map`); next to the 8 degC/pixel slope of the hot spot that is +-1.5 degC.
-  A finer simulation grid would fix this.
-- The scalp is mostly excluded by the fat margin: with motion, it cannot be monitored reliably
+- Registration is needed so the dose is added up in the right tissue, but alone it is not enough.
+- Single baseline leaves hundreds of false ablation pixels (other tissue moved in, fat). The
+  multi-baseline library brings the unheated error to the static level (median 0.15 degC) and the
+  ablation zone to 21 vs 21 (3 pixels shifted).
+- Referenceless needs no baseline and gets the ablation zone right, but only near the target, and
+  it is biased where the image phase is not smooth (CSF: about +1.3 degC, from imperfect RF spoiling).
+- What is left (tumor RMSE ~1.5 vs 0.42 without motion) is motion DURING the image: the hot spot
+  is blurred and ghosted along y, which no baseline method removes. With heating, the magnitude
+  check also rejects 7.5% of the hot-spot pixel-frames (the steep phase across a voxel lowers its
+  magnitude); a looser threshold keeps them but lets more false pixels in (0.35: 26 px, 0 missed;
+  no check: 32 px). Filling the gaps in time was tried and did not help (RMSE 1.72).
+- The scalp is mostly excluded by the fat margin: with motion it cannot be monitored reliably
   without fat suppression.
+- (Earlier 2 mm Bloch data, motion only between images: multi-baseline 21 vs 21, RMSE 0.65.)
+
+## Paper vs our results (`python experiments/paper_checks.py`)
+
+Each line tests a statement of Rieke & Butts Pauly (2008) with the `fine` simulator. The script
+writes its figures and printout to `results/paper_checks/` (not in git); copies for the report are
+in `docs/figures/` (see below).
+
+| Paper says | We find |
+|---|---|
+| Eq. 16: dT = dphi / (gamma alpha B0 TE) | uniform +10 degC (no fat) measured as 10.000 degC, p95 error 0.03 (`validate_fine`) |
+| Eq. 18: phase noise = sigma / A | measured / predicted temperature noise = 0.98 over 6483 pixels; WM 0.12 (0.13), GM 0.15 (0.16), CSF 0.27 (0.28) degC |
+| Eq. 19: best TE = T2* | TE sweep: best TE 54 ms for WM (T2* 53), 66 ms for GM (T2* 66). Our TE 20 ms has 1.44x the best noise but keeps 3 s per image (TE 53 needs ~6.4 s) |
+| p. 9: alpha is -0.009 to -0.01 ppm/degC | using -0.009 instead of -0.01: peak rise +11% (27.1 -> 30.1 degC); ablation zone only +1 px (steep edge) |
+| p. 10, 12: fat has no PRF shift; fat partial volume gives over- or underestimation depending on TE | next to fat, typical error -0.71 degC at TE 18.85 ms and +0.15 degC at TE 20 ms (half a fat-water cycle apart); far from fat < 0.5 degC |
+| p. 11: field drift looks like heating; a fitted plane removes it | 0.02 Hz/s drift: -0.94 degC average bias over the 120 s without correction (theory -0.94; -1.88 at the end), 0.00 with the plane |
+| p. 13-14, Fig. 6: motion breaks baseline subtraction | single baseline: 243 ablated pixels instead of 21 |
+| p. 14: multi-baseline library | unheated error back to the static level, ablation 21 vs 21 (3 pixels shifted) |
+| p. 15: referenceless, no baseline | ablation 21 vs 21 near the target; biased where the phase is not smooth (CSF) |
+
+### Figures for the report (`docs/figures/`, copies of the outputs above)
+
+| File | Shows |
+|---|---|
+| `fine_vs_old_simulator.png` | old 2 mm phantom (blocks, 1.5 T values) vs the `fine` simulator (0.5 mm object, 3 T) |
+| `recon_baseline.png` | Member 4 output, baseline: MR temperature vs truth, error, time curve, ablation zone |
+| `recon_head_motion_uncorrected.png` | head motion, no correction (zoom on the target; the false pixels are outside it) |
+| `recon_head_motion.png` | head motion, multi-baseline correction |
+| `motion_ablation_whole_brain.png` | whole slice: no correction 243 px vs multi-baseline 21 vs referenceless 21 (true 21) |
+| `eq18_noise_vs_signal.png` | Eq. 18: measured vs predicted temperature noise, every pixel |
+| `eq19_te_sweep.png` | Eq. 19: temperature noise vs TE, best TE = T2* |
+| `p12_fat_partial_volume.png` | p. 12: error next to fat at two TEs half a fat-water cycle apart |
+| `paper_checks.txt` | printout of `experiments/paper_checks.py` |
 
 Notes for Member 5: Dice stays 1.00 even without unwrapping (the dose saturates), so also report
 temperature errors; Dice is undefined when both zones are empty (mild); all configs use `seed: 0`,
@@ -397,7 +459,12 @@ The experiment list is in the work-division document.
 - Thermal tissue properties are approximate literature values.
 - Skull is not modeled (no signal in the phantom); heat equation uses the soft tissues only.
 - Field error amplitude (20 Hz), drift rate (0.02 Hz/s) and breathing amplitude (2 mm) are chosen values.
-- Temperature is assumed constant during one image acquisition (frame k sees `temp_true[k]`).
+- `fine` simulator: temperature and motion change every 4 lines (0.12 s) during an image; the
+  baseline (frame 0) is acquired before heating starts. Other simulators: temperature constant
+  during one image (frame k sees `temp_true[k]`).
+- `fine` simulator: the tissue steady state comes from one Bloch voxel at zero off-resonance;
+  off-resonance during the readout is exact, its small effect on the steady state is not modeled.
+- Heat model and recon use the 2 mm phantom (`phantom.npz`); only the scanner sees the 0.5 mm brain.
 - Simulators: one spin column of 256 isochromats per 2 mm voxel; the Python Bloch simulator
   uses an instantaneous (hard) RF pulse, so the slice profile is not modeled (Koma models it).
 - PRF coefficient: -0.01 ppm/degC (the paper reports -0.009 to -0.01).

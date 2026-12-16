@@ -48,7 +48,7 @@ recon:                          # Member 4: phase -> temperature
   referenceless_outer_mm: 34    # ... and up to this radius
   referenceless_order: 2        # polynomial order of the background phase
 
-simulator: koma                 # koma (Julia) | bloch (Python, runs the .seq) | analytic (fast formula); koma falls back to bloch without Julia
+simulator: fine                 # fine (0.5 mm object, 3 T, timed lines; default) | koma (Julia) | bloch (Python, runs the .seq) | analytic (fast formula)
 spins_per_voxel: 256            # spins through the slice so the spoiler works; 256 needed for long-T2 tissue (Test 17)
 
 seed: 0                         # رقم ثابت عشان النتايج تتكرر نفسها
