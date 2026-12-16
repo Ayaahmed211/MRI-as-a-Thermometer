@@ -136,11 +136,18 @@ def design_gre_sequence(
         delay=gx.rise_time,
         system=system,
     )
-    gx_pre = pp.make_trapezoid(channel="x", area=-gx.area / 2.0, system=system)
+    # Readout prewinder. Pulseq samples the ADC at the CENTER of each dwell
+    # interval, i.e. at (m + 0.5) * dwell. With a prewinder of -gx.area/2 the
+    # samples would land at kx = (m - Nx/2 + 0.5) * dkx (half a sample off the
+    # DFT grid). The extra -dkx/2 puts them exactly on kx = (m - Nx//2) * dkx,
+    # the same grid np.fft.fftshift uses, so sample Nx//2 is the true k = 0.
+    gx_pre = pp.make_trapezoid(channel="x", area=-gx.area / 2.0 - delta_kx / 2.0, system=system)
 
     # 3. Phase-Encoding Gradients
+    # ky = (i - Ny//2) * dky: the centered DFT grid (np.fft.fftshift convention).
+    # The old (i - Ny/2) gave half-integer ky for odd Ny (103), i.e. off-grid.
     delta_ky = 1.0 / fov_y
-    phase_areas = (np.arange(matrix_y) - matrix_y / 2.0) * delta_ky
+    phase_areas = (np.arange(matrix_y) - matrix_y // 2) * delta_ky
     max_phase_area = max(abs(float(phase_areas.min())), abs(float(phase_areas.max())))
     gy_pre_max = pp.make_trapezoid(channel="y", area=max_phase_area, system=system)
 
@@ -156,9 +163,15 @@ def design_gre_sequence(
     gz_reph.delay = t_pre - pp.calc_duration(gz_reph)
 
     # 4. TE Delay Calculation
+    # TE is measured from the RF CENTER to the k = 0 sample.
+    # calc_rf_center() is relative to the start of the RF shape, so the RF dead-time
+    # delay must be added; and the excitation block lasts until the slice-select
+    # gradient has ramped down, so use calc_duration(rf, gz), not calc_duration(rf).
     rf_center, _ = pp.calc_rf_center(rf)
-    rf_time_to_end = pp.calc_duration(rf) - rf_center
-    echo_center = gx.rise_time + gx.flat_time / 2.0
+    rf_block_dur = pp.calc_duration(rf, gz)
+    rf_time_to_end = rf_block_dur - (rf.delay + rf_center)
+    # TE is measured to the sample where kx = 0 (sample Nx//2, centered in its dwell).
+    echo_center = gx.rise_time + (matrix_x // 2 + 0.5) * dwell
     te_delay_time = te_s - rf_time_to_end - t_pre - echo_center
     te_delay_time = round(te_delay_time / system.grad_raster_time) * system.grad_raster_time
 
@@ -176,7 +189,7 @@ def design_gre_sequence(
 
     # 6. TR Delay Calculation
     te_delay_dur = te_delay_time if te_delay else 0.0
-    dur_per_tr_base = pp.calc_duration(rf) + t_pre + te_delay_dur + pp.calc_duration(gx) + t_post
+    dur_per_tr_base = rf_block_dur + t_pre + te_delay_dur + pp.calc_duration(gx) + t_post
     tr_delay_time = tr_s - dur_per_tr_base
     tr_delay_time = round(tr_delay_time / system.grad_raster_time) * system.grad_raster_time
 
@@ -192,8 +205,23 @@ def design_gre_sequence(
     rf_inc = 0.0
     rf_spoiling_inc = 117.0  # degrees
 
-    for i in range(matrix_y):
-        # RF spoiling phase cycling
+    # Dummy scans (Nishimura 7.4): the spoiled-GRE signal only equals the Ernst
+    # steady-state value after the longitudinal magnetization has settled, which
+    # takes several T1-dependent time constants (about 13 TRs for CSF at 20 deg /
+    # 29 ms). Without them the first phase-encoding lines are brighter than the
+    # last ones, an amplitude modulation along ky that shows up as blurring and
+    # ghosting along y. A dummy TR is a full TR (RF, spoiling, gradients) with
+    # the ADC off and no phase encoding. On a real scanner they run once before
+    # the baseline image; the simulators start every frame from equilibrium, so
+    # they replay them for every frame. They are not counted in frame_duration_s.
+    n_dummy = int(seq_cfg.get("dummy_scans", 0))
+
+    for i in range(-n_dummy, matrix_y):
+        is_dummy = i < 0
+        area_y = 0.0 if is_dummy else phase_areas[i]
+
+        # RF spoiling phase cycling (continues through the dummies, so the
+        # spoiling pattern is already in steady state when the ADC starts)
         phase_rad = np.deg2rad(rf_phase)
         rf.phase_offset = phase_rad
         adc.phase_offset = phase_rad
@@ -202,18 +230,21 @@ def design_gre_sequence(
         seq.add_block(rf, gz)
 
         # Block 2: Phase encoding + slice rephasing + readout prewinder
-        gy_pre = pp.make_trapezoid(channel="y", area=phase_areas[i], duration=t_pre, system=system)
+        gy_pre = pp.make_trapezoid(channel="y", area=area_y, duration=t_pre, system=system)
         seq.add_block(gx_pre, gy_pre, gz_reph)
 
         # Block 3: Delay to reach TE (if needed)
         if te_delay:
             seq.add_block(te_delay)
 
-        # Block 4: Readout gradient + ADC sampling
-        seq.add_block(gx, adc)
+        # Block 4: Readout gradient + ADC sampling (gradient only for dummies)
+        if is_dummy:
+            seq.add_block(gx)
+        else:
+            seq.add_block(gx, adc)
 
         # Block 5: Phase rewinder + slice spoiler gradient
-        gy_rew = pp.make_trapezoid(channel="y", area=-phase_areas[i], duration=t_post, system=system)
+        gy_rew = pp.make_trapezoid(channel="y", area=-area_y, duration=t_post, system=system)
         gz_spoil_curr = pp.make_trapezoid(channel="z", area=4.0 / slice_thickness, duration=t_post, system=system)
         seq.add_block(gy_rew, gz_spoil_curr)
 
@@ -239,6 +270,16 @@ def design_gre_sequence(
     actual_tr_s = dur_per_tr_base + (tr_delay_time if tr_delay else 0.0)
     frame_duration_s = matrix_y * actual_tr_s
 
+    # Each dynamic frame k is treated as an image centered at t = k * frame_dt_s,
+    # with the temperature of that instant. That only makes sense if one image
+    # (matrix_y x TR) fits inside one frame interval.
+    frame_dt = cfg.get("frame_dt_s")
+    if frame_dt is not None and frame_duration_s > float(frame_dt) + 1e-9:
+        raise ValueError(
+            f"One image takes {frame_duration_s:.3f} s ({matrix_y} lines x TR {actual_tr_s * 1e3:.1f} ms) "
+            f"but frames are {float(frame_dt):.3f} s apart. Lower TR or matrix_y, or raise frame_dt_s."
+        )
+
     meta = {
         "sequence_type": "Spoiled GRE",
         "B0_T": b0_t,
@@ -262,6 +303,7 @@ def design_gre_sequence(
         "adc_samples": matrix_x,
         "adc_dwell_s": dwell,
         "rf_spoiling_inc_deg": rf_spoiling_inc,
+        "dummy_scans": n_dummy,
     }
 
     return seq, meta
@@ -272,7 +314,7 @@ if __name__ == "__main__":
 
     cfg_path = Path("configs/baseline.yaml")
     if cfg_path.exists():
-        with open(cfg_path) as f:
+        with open(cfg_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
     else:
         cfg = {"field_T": 3.0, "sequence": {"TE_ms": 20, "TR_ms": 30, "flip_deg": 15}}

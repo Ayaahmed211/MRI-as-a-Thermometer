@@ -1,13 +1,18 @@
-"""Sequence-Based MRI Scanner Simulator and Pipeline Driver (Member 3).
+"""MRI scanner simulation and pipeline Stage 3 driver (Member 3).
 
-Integrates:
-- PyPulseq spoiled GRE sequence design.
-- True temperature map to PRF frequency shift conversion.
-- Static B0 inhomogeneity, time-dependent drift, and breathing motion.
-- Discrete isochromat/Bloch signal acquisition modeling Ernst steady-state,
-  T2* decay, and off-resonance phase evolution.
-- Realistic complex k-space formation and post-simulation Gaussian noise.
-- Output serialization to HDF5 (kspace.h5), NumPy arrays, and preview plots.
+Three simulators, chosen with `simulator:` in the config:
+- "koma"     : KomaMRI.jl (Julia) runs the PyPulseq .seq file (Bloch simulation).
+- "bloch"    : mri/bloch_sim.py runs the same .seq file in Python (Bloch,
+               isochromats spread through the slice so spoiling works).
+- "analytic" : simulate_frame_signal(), the Ernst steady-state formula with
+               TE/TR/flip only (assumes perfect spoiling; no gradients, so no
+               chemical-shift displacement). Fast, for large parameter sweeps.
+               Checked against "bloch": the temperature from the phase
+               difference agrees within about 0.04 degC (validate_mri.py).
+
+Common to all: true temperature -> PRF frequency shift, static B0 error, drift,
+breathing motion, noise added to k-space afterwards, outputs in kspace.h5 / .npy.
+If "koma" is requested but Julia is not installed, "bloch" is used instead.
 """
 
 import argparse
@@ -17,7 +22,6 @@ from typing import Any, Dict, Optional, Tuple
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy import interpolate
 
 from phantom.scan_conditions import (
     add_noise,
@@ -29,6 +33,8 @@ from phantom.scan_conditions import (
 )
 from mri.frequency_shift import compute_total_off_resonance
 from mri.gre_sequence import design_gre_sequence
+from mri.kspace import image_to_kspace, kspace_to_image
+from mri.bloch_sim import simulate_sequence
 
 
 def simulate_frame_signal(
@@ -36,7 +42,11 @@ def simulate_frame_signal(
     df_total_hz: np.ndarray,
     seq_meta: Dict[str, Any],
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Simulate the MRI signal acquisition for a single frame using the designed GRE sequence.
+    """FAST ANALYTIC model of one frame of the spoiled GRE (simulator: "analytic").
+
+    Uses only TE, TR and the flip angle of the designed sequence, not its gradients:
+    it assumes perfect spoiling and that the whole echo is acquired at TE. For a
+    simulation that runs the actual sequence see mri/bloch_sim.py.
 
     Signal physics:
     - Ernst steady-state transverse magnetization for spoiled GRE:
@@ -44,10 +54,11 @@ def simulate_frame_signal(
       where E1 = exp(-TR / T1).
     - Echo time evolution:
         S(TE) = M_xy * exp(-TE / T2*) * exp(1j * 2 * pi * df_total * TE)
-    - 2D Fourier spatial encoding corresponding to the Cartesian readout trajectory:
-        kspace = fft2(S, norm="ortho")
+    - 2D Fourier spatial encoding on the centered Cartesian grid the sequence acquires
+      (DC at [Ny//2, Nx//2], see mri/kspace.py):
+        kspace = image_to_kspace(S)
     - Reconstructed complex image:
-        img = ifft2(kspace, norm="ortho")
+        img = kspace_to_image(kspace)
 
     Parameters
     ----------
@@ -91,8 +102,8 @@ def simulate_frame_signal(
     s_te = np.where(valid, m_ss * t2s_decay * phase_acc, 0.0)
 
     # Spatial Fourier encoding: scanner k-space trajectory
-    kspace = np.fft.fft2(s_te, norm="ortho")
-    img = np.fft.ifft2(kspace, norm="ortho")
+    kspace = image_to_kspace(s_te)
+    img = kspace_to_image(kspace)
 
     return kspace, img
 
@@ -101,8 +112,12 @@ def run_mri_simulation(
     cfg: Dict[str, Any],
     out_dir: Optional[str | Path] = None,
     show: bool = False,
+    engine: str = "bloch",
 ) -> Dict[str, Any]:
-    """Execute the complete Stage 3 MRI sequence and scanner simulation.
+    """Execute the complete Stage 3 MRI sequence and scanner simulation in Python.
+
+    engine : "bloch" (runs the PyPulseq sequence, mri/bloch_sim.py) or
+             "analytic" (Ernst formula, simulate_frame_signal).
 
     Parameters
     ----------
@@ -183,18 +198,12 @@ def run_mri_simulation(
     # Save static B0 field map so both Python and KomaMRI simulations share it
     np.save(out_dir / "static_b0.npy", static_b0)
 
-    # 5. Timing & Temperature Interpolation Model
-    # Nominal frame timestamps during acquisition
-    # For baseline (frame 0), temperature is strictly 37.0 °C (unheated).
-    # For subsequent frames, temperature is evaluated at each frame's acquisition center time.
-    interp_temp = interpolate.interp1d(
-        t_true,
-        temp_true,
-        axis=0,
-        kind="linear",
-        bounds_error=False,
-        fill_value=(temp_true[0], temp_true[-1]),
-    )
+    # 5. Timing model (the same one simulate_koma.jl uses)
+    # Frame k is an image whose acquisition is CENTERED at t_true[k], so it sees the
+    # true temperature temp_true[k] (temperature assumed constant during one image,
+    # see README assumptions). Member 5 can then compare temp_est[k] with
+    # temp_true[k] directly, with no hidden time lag.
+    # (design_gre_sequence checks that one image fits inside one frame interval.)
 
     kspace_clean = np.zeros((num_frames, matrix_y, matrix_x), dtype=complex)
     images_clean = np.zeros((num_frames, matrix_y, matrix_x), dtype=complex)
@@ -205,20 +214,20 @@ def run_mri_simulation(
     motion_amp_mm = float(scan_cfg.get("motion_amp_mm", 2.0))
     breathing_period_s = float(scan_cfg.get("breathing_period_s", 4.0))
 
+    if engine not in ("bloch", "analytic"):
+        raise ValueError(f"engine must be 'bloch' or 'analytic', got {engine!r}")
+    spins_z = int(cfg.get("spins_per_voxel", 256))
+    print(f"  Python simulator: {engine}" + (f" ({spins_z} spins/voxel)" if engine == "bloch" else ""))
     print(f"  Simulating {num_frames} acquisition frames (1 baseline + {num_frames - 1} dynamic)...")
 
     for k in range(num_frames):
         t_k = float(t_true[k])
 
-        # Temperature map for frame k
+        # Temperature map for frame k (frame 0 = baseline before heating, 37 °C)
         if k == 0:
-            # Baseline acquisition at 37 °C before heating
             t_frame = np.full((matrix_y, matrix_x), 37.0, dtype=float)
         else:
-            # Evaluate ground truth at frame acquisition center time
-            t_acq_center = (k - 1) * frame_duration_s + (matrix_y / 2.0) * tr_s
-            t_eval = min(float(t_true[-1]), max(0.0, t_acq_center))
-            t_frame = interp_temp(t_eval)
+            t_frame = temp_true[k]
 
         # Apply breathing displacement if enabled
         if motion_enabled:
@@ -241,11 +250,15 @@ def run_mri_simulation(
         )
 
         # Simulate scanner signal acquisition
-        k_clean, img_clean = simulate_frame_signal(
-            phantom_dict=phantom_current,
-            df_total_hz=df_total,
-            seq_meta=seq_meta,
-        )
+        if engine == "bloch":
+            k_clean = simulate_sequence(phantom_current, df_total, seq, seq_meta, spins_z=spins_z)
+            img_clean = kspace_to_image(k_clean)
+        else:
+            k_clean, img_clean = simulate_frame_signal(
+                phantom_dict=phantom_current,
+                df_total_hz=df_total,
+                seq_meta=seq_meta,
+            )
 
         kspace_clean[k] = k_clean
         images_clean[k] = img_clean
@@ -264,7 +277,7 @@ def run_mri_simulation(
         ref_mask = (phantom_base["label"] == wm_label) & valid & (~phantom_base.get("fat_mask", np.zeros_like(valid)))
 
         kspace_noisy = add_noise(kspace_clean, snr=float(snr_req), seed=seed, ref_mask=ref_mask)
-        mri_images = np.fft.ifft2(kspace_noisy, axes=(-2, -1), norm="ortho")
+        mri_images = kspace_to_image(kspace_noisy)
     else:
         kspace_noisy = kspace_clean.copy()
         mri_images = images_clean.copy()
@@ -289,7 +302,10 @@ def run_mri_simulation(
         h5f.create_dataset("fov", data=np.array(seq_meta["fov_m"], dtype=float))
 
         # Metadata attributes
-        h5f.attrs["simulator"] = "Python (analytic Bloch)"
+        h5f.attrs["simulator"] = (
+            f"Python Bloch, runs the .seq file ({spins_z} spins/voxel)" if engine == "bloch"
+            else "Python analytic (Ernst steady state, ideal spoiling)"
+        )
         h5f.attrs["sequence"] = seq_meta["sequence_type"]
         h5f.attrs["TE_s"] = te_s
         h5f.attrs["TR_s"] = tr_s
@@ -303,7 +319,7 @@ def run_mri_simulation(
         h5f.attrs["slice_thickness_m"] = seq_meta["slice_thickness_m"]
         h5f.attrs["snr"] = float(snr_req) if snr_req else -1.0
         h5f.attrs["seed"] = seed
-        h5f.attrs["kspace_convention"] = "unshifted (DC at [0,0]), reconstructed via np.fft.ifft2(..., norm='ortho')"
+        h5f.attrs["kspace_convention"] = "centered (DC at [Ny//2, Nx//2]); image = mri.kspace.kspace_to_image(kspace)"
 
     # 7B. NumPy arrays
     np.save(out_dir / "mri_images.npy", mri_images)
@@ -434,7 +450,13 @@ def run_mri_stage(cfg: Dict[str, Any], out: Path) -> None:
         np.save(out / "static_b0.npy", static_b0)
 
     preferred_sim = str(cfg.get("simulator", "koma")).lower()
-    julia_bin = find_julia_executable() if preferred_sim != "python" else None
+    if preferred_sim == "python":          # old name of the analytic model
+        preferred_sim = "analytic"
+    if preferred_sim not in ("koma", "bloch", "analytic"):
+        raise ValueError(f"simulator must be koma, bloch or analytic, got {preferred_sim!r}")
+    julia_bin = find_julia_executable() if preferred_sim == "koma" else None
+    if preferred_sim == "koma" and julia_bin is None:
+        print("  [Note] Julia not found: using the Python Bloch simulator (runs the same .seq file).")
 
     if julia_bin is not None:
         print(f"  Stage 3: Running KomaMRI.jl Bloch simulator via Julia ({julia_bin})...")
@@ -442,7 +464,7 @@ def run_mri_stage(cfg: Dict[str, Any], out: Path) -> None:
         import yaml
 
         cfg_temp = out / "current_run_cfg.yaml"
-        with open(cfg_temp, "w") as f:
+        with open(cfg_temp, "w", encoding="utf-8") as f:
             yaml.dump(cfg, f)
 
         script_koma = Path(__file__).resolve().parent / "simulate_koma.jl"
@@ -471,7 +493,7 @@ def run_mri_stage(cfg: Dict[str, Any], out: Path) -> None:
                     else:
                         kspace_noisy = kspace_clean.copy()
 
-                    mri_images = np.fft.ifft2(kspace_noisy, axes=(-2, -1), norm="ortho")
+                    mri_images = kspace_to_image(kspace_noisy)
                     mri_mag = np.abs(mri_images)
                     mri_phase = np.angle(mri_images)
 
@@ -506,9 +528,10 @@ def run_mri_stage(cfg: Dict[str, Any], out: Path) -> None:
         except Exception as e:
             print("  [Warning] Julia execution exception:", e)
 
-    # Fallback to Python simulation
-    print("  Stage 3: Running Python Ernst/Bloch scanner simulation...")
-    run_mri_simulation(cfg, out_dir=out)
+    # Python simulators (also the fallback when Koma is unavailable or fails)
+    engine = "analytic" if preferred_sim == "analytic" else "bloch"
+    print(f"  Stage 3: Running Python {engine} scanner simulation...")
+    run_mri_simulation(cfg, out_dir=out, engine=engine)
 
 
 if __name__ == "__main__":
@@ -517,10 +540,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Block 3: MRI Sequence & Scanner Simulation")
     parser.add_argument("--config", default="configs/baseline.yaml", help="Path to experiment YAML configuration")
     parser.add_argument("--show", action="store_true", help="Display diagnostic preview window")
+    parser.add_argument("--engine", default="bloch", choices=["bloch", "analytic"], help="Python simulator")
     args = parser.parse_args()
 
-    with open(args.config) as f:
+    with open(args.config, encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
     out = Path("results") / cfg["name"]
-    run_mri_simulation(cfg, out_dir=out, show=args.show)
+    run_mri_simulation(cfg, out_dir=out, show=args.show, engine=args.engine)

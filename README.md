@@ -19,6 +19,21 @@ simulation we know the true temperature.
 | 4. Reconstruction and PRF thermometry | Member 4 | To do |
 | 5. Evaluation, experiments, figures, animation | Member 5 | To do |
 
+### Fixes after the review of blocks 1-3 (branch `fixes/members-1-3`)
+
+Each fix is its own commit; the commit message has the full reasoning and numbers.
+
+| Problem | Fix | Why it matters |
+|---|---|---|
+| Koma images were not a brain (ghosting along y) | 256 spins per voxel through the slice + 80 dummy scans; new Python Bloch simulator that runs the `.seq` | with one spin per voxel spoiling cannot work; the temperature maps would have been wrong |
+| Tests passed on broken data | Tests 16-19 run the real sequence / inspect the saved data | the old suite gave PASS to the ghosted Koma data |
+| Python simulator did not use the sequence | renamed `analytic`, described honestly, checked against the Bloch run (0.02 degC) | we can defend it in front of the doctor |
+| k-space labeled "unshifted" but acquired centered; off-grid by half a sample; Koma image shifted 1-2 pixels | sequence samples exactly the DFT grid; one convention in `mri/kspace.py`; Koma spins on the scanner grid | otherwise the estimated temperature map is misaligned with `temp_true` |
+| TE was 19.96 ms, TR 30.06 ms | exact timing (20.000 / 29.000 ms) | TE enters the temperature formula directly |
+| Python and Koma used different frame times; one image took 3.09 s for 3 s frames | both: frame k centered at `t[k]`; TR 29 ms | otherwise a hidden time lag shows up as error |
+| Configs (Arabic comments) crashed on Windows | open as UTF-8 | the pipeline did not start |
+| `results/` and `__pycache__/` were committed | `.gitignore` | stale outputs in Git |
+
 ## Quick start
 
 ```bash
@@ -33,8 +48,10 @@ This runs stages 1, 2, and 3 for real (stages 4 and 5 print "not implemented yet
 everything to `results/baseline/`. The `results/` folder is **not** in Git, so everyone
 generates it locally with the command above.
 
-Julia and KomaMRI are only needed to regenerate the raw brain
-(`julia phantom/export_phantom.jl`). `phantom/phantom_raw.npz` is already in the repo.
+Julia and KomaMRI are optional. They are needed to regenerate the raw brain
+(`julia phantom/export_phantom.jl`, `phantom/phantom_raw.npz` is already in the repo) and for
+the `koma` simulator. Without Julia, stage 3 uses the Python Bloch simulator, which runs the
+same `.seq` file (about 5 minutes for the 41 frames).
 
 ## Repository layout
 
@@ -56,7 +73,13 @@ run_pipeline.py runs the five stages in order from a config file
 - **Plots:** use `origin="lower"` in `imshow`, so the brain is the right way up.
 - **Units:** temperature in degC, time in seconds, T1 and T2 in **seconds** (not ms),
   frequency shifts in Hz, lengths in meters (millimeters where stated).
-- **Frames:** one image every 3 s (`frame_dt_s` in the config).
+- **Frames:** one image every 3 s (`frame_dt_s` in the config). Frame `k` is an image
+  centered at `t[k]` and sees `temp_true[k]`, so `temp_est[k]` is compared with `temp_true[k]`.
+  One image (103 lines x TR 29 ms = 2.987 s) must fit in one frame; the sequence design
+  refuses settings where it does not.
+- **k-space is stored centered:** DC at `[51, 43]` (`[Ny//2, Nx//2]`). Always convert with
+  `mri.kspace.kspace_to_image` / `image_to_kspace`, never with a bare `np.fft.ifft2`.
+  Pixel `[51, 43]` is the scanner isocenter.
 - **No hard-coded numbers in code:** read them from the yaml config.
 - **Branches:** work in your own folder; run `git pull` before every push.
 
@@ -175,47 +198,68 @@ and must be unwrapped.**
 
 ## Member 3: MRI Sequence Design and Scanner Simulation (`mri/`)
 
-Member 3 implements the pulse sequence design and MRI scanner simulation, taking the ground-truth
-temperature maps from Block 2 and simulating the raw complex k-space and complex images measured by an MRI scanner.
-
 | File | What it does |
 |---|---|
-| `gre_sequence.py` | PyPulseq: Designs a 2D Spoiled Gradient Echo (GRE) sequence (RF sinc pulse, slice selection + rephaser, phase-encoding table, readout gradient + ADC, rewinder gradients, slice spoiler, and RF spoiling). Checks timing and gradient limits; saves `gre_sequence.seq`. |
-| `frequency_shift.py` | Computes the water PRF shift ($\Delta f = \text{hz\_per\_degC}(B_0) \times (T - 37)$) on water-containing pixels only (strictly zero on fat pixels using `fat_mask`). Combines static $B_0$ field error, linear $B_0$ drift, and chemical shift into total off-resonance. |
-| `simulate_mri.py` | Complete sequence-based scanner simulation engine across all 41 frames. Handles baseline at 37 °C, dynamic heating/cooling frames, breathing motion displacement via `apply_motion()`, Ernst steady-state magnetization, $T_2^*$ decay, phase accumulation, k-space Fourier encoding, post-simulation Gaussian noise calibration (`add_noise`), and serialization to HDF5/NumPy. |
-| `simulate_koma.jl` | KomaMRI (Julia): Reads `gre_sequence.seq`, builds `KomaMRI.Phantom` from `phantom.npz`, and executes Bloch simulation using `KomaMRI.simulate(obj, seq, sys)`. |
-| `validate_mri.py` | Complete test suite implementing Tests 1 through 9. |
+| `gre_sequence.py` | PyPulseq 2D spoiled gradient echo: sinc RF pulse with slice selection and rephaser, phase-encoding table, readout with prewinder and ADC, rewinder, slice spoiler, RF spoiling (117 deg), and `dummy_scans`. Checks timing and gradient limits; saves `gre_sequence.seq`. TE and TR are exact (20.000 / 29.000 ms, measured from the sequence). |
+| `frequency_shift.py` | Water PRF shift `hz_per_degC(B0) * (T - 37)` on water pixels only (zero in fat), plus static B0 error, drift and fat chemical shift = total off-resonance. |
+| `kspace.py` | The one k-space <-> image convention of the project (centered grid). |
+| `bloch_sim.py` | Python Bloch simulator that **runs the `.seq` file**: gradient waveforms, RF phases and ADC times/phases are read from the sequence. 256 spins per voxel spread through the slice so the spoiler works. |
+| `simulate_mri.py` | Stage 3 driver: loops over the 41 frames (baseline at 37 degC, heating, cooling), applies motion, B0 error, drift, runs the chosen simulator, adds noise to k-space, saves the outputs. Also holds the fast analytic model `simulate_frame_signal`. |
+| `simulate_koma.jl` | KomaMRI (Julia): runs the same `.seq` file on the phantom (256 spins per voxel). |
+| `validate_mri.py` | 19 self-tests, see below. |
 
-### How PyPulseq and KomaMRI Work Together
+### Three simulators (`simulator:` in the config)
 
-1. **PyPulseq** models the physical MRI sequence: timing, RF pulse shape, gradient waveforms, ADC sampling events, and safety/raster constraints. It generates the standard open-file sequence format `gre_sequence.seq`.
-2. **KomaMRI** (and our sequence-based discrete Bloch simulator in Python) takes the exact PyPulseq sequence and propagates the magnetization of the virtual brain phantom spins over time, accounting for $T_1$, $T_2^*$, proton density, and the temperature-dependent off-resonance $\Delta f(x, y, t)$.
-3. Noise is added to k-space **after** simulation using `add_noise()`, allowing the exact same clean simulation to be evaluated across multiple SNR levels.
+| Value | What it is | Use it for |
+|---|---|---|
+| `koma` (default) | KomaMRI Bloch simulation of the `.seq` file. Falls back to `bloch` if Julia is not installed. | the reference run |
+| `bloch` | Python Bloch simulation of the same `.seq` file (`mri/bloch_sim.py`), about 16 s per frame. | the reference run without Julia |
+| `analytic` | Ernst steady-state formula with TE, TR, flip angle only: assumes perfect spoiling, no gradients, so no chemical-shift displacement of fat. Very fast. | large parameter sweeps |
 
-### Validation Test Suite (`python mri/validate_mri.py`)
+The analytic model was checked against `bloch` (Test 17): magnitude correlation 0.999 and the
+temperature from the phase difference agrees within 0.02 degC.
 
-Run `python mri/validate_mri.py` to execute all 9 self-tests:
-- **Test 1 – Sequence validity:** Validates PyPulseq sequence timing, raster constraints, and confirms TE (20.00 ms) and TR (30.00 ms) match configured values.
-- **Test 2 – Baseline scan:** Confirms the baseline frame at 37 °C has zero thermal frequency shift ($\Delta f_{\text{heat}} = 0$).
-- **Test 3 – Temperature-dependent frequency shift:** Confirms a $+10$ °C rise produces $-12.774$ Hz in water at 3 T (0.00% error) and strictly 0.0 Hz in fat.
-- **Test 4 – Phase validation against theory:** Validates noise-free phase difference against $\Delta\phi = \gamma \alpha B_0 \text{TE} \Delta T$ (measured error $0.0000\% < 1.0\%$).
-- **Test 5 – Static $B_0$ field error:** Confirms baseline subtraction cancels static $B_0$ inhomogeneity down to $2.44 \times 10^{-15}$ rad.
-- **Test 6 – $B_0$ drift:** Confirms linear drift evolution over time (mimicking fake heating if uncorrected).
-- **Test 7 – Breathing motion:** Confirms phantom and temperature map move by the exact commanded displacement ($+2.00$ mm) while keeping all maps aligned.
-- **Test 8 – Complex output:** Confirms generated k-space and reconstructed images contain non-zero real and imaginary components and preserve phase.
-- **Test 9 – Noise addition:** Confirms post-simulation noise matches requested SNR (measured SNR 10.00, 24.99, 49.98, 99.95 for target 10, 25, 50, 100).
+### Why spoiling needs many spins per voxel, and why dummy scans
+
+Spoiling removes the transverse magnetization left over from the previous TR by giving the
+spins **inside one voxel** different phases (the slice spoiler winds 4 cycles across the slice)
+so they cancel. A simulation with **one spin per voxel** cannot do that: the leftover
+magnetization adds up from TR to TR and the image is full of ghosts. That is what happened in
+the first Koma run (ghost ratio 0.94, correlation with the brain 0.10). With 256 spins spread
+through the slice thickness the image is clean (ghost 0.013). 64 or 128 spins look clean too
+(ghost 0.03) but are not enough: when the off-resonance changes over the whole image (drift),
+long-T2 tissue shows fake temperature errors (p95: CSF 3.6, GM 1.5 degC). 256 spins: < 0.25 degC;
+512 gives the same.
+
+The spoiled-GRE signal is only the Ernst steady-state value after the magnetization has settled.
+For CSF (longest T1) one time constant is about 13.6 TRs, so `dummy_scans: 80` (about 6 time
+constants) are played with the ADC off before each image (Nishimura ch. 7.4).
+
+### Validation (`python mri/validate_mri.py`)
+
+- Tests 1-9, 11-13: sequence timing, PRF shift values, B0 error cancels in the baseline
+  subtraction, drift does not, motion, complex outputs, noise calibration, TE sweep, 1.5 T.
+  They run the analytic model, so they check that the formulas are wired correctly.
+- Test 10: KomaMRI single-spin phase check (needs Julia, otherwise SKIP).
+- Tests 14-15: Koma script receives motion / B0 / drift; provenance tag in `kspace.h5`.
+- **Test 16:** spoiling: 1 spin/voxel is ghosted (0.756), 256 spins clean (0.013).
+- **Test 17:** Bloch run of the `.seq` vs analytic model (image corr 0.999, temperature 0.021 degC),
+  and a uniform 2.4 Hz off-resonance gives the same temperature in every tissue (p95 < 0.25 degC).
+- **Test 18:** a point object reconstructs exactly at its pixel (k-space grid and recon convention).
+- **Test 19:** the saved `results/baseline/kspace.h5` is a real image of the phantom
+  (it fails on the first Koma data: corr 0.103).
 
 ### Outputs saved to `results/<name>/`
 
 | File | Shape / Format | Contents |
 |---|---|---|
-| `kspace.h5` | `(41, 103, 86)` complex128 | Complex k-space for baseline and 40 dynamic frames, plus clean k-space dataset, frame times `t`, TE, TR, flip angle, $B_0$, matrix, FOV, slice thickness, SNR. |
-| `mri_images.npy` | `(41, 103, 86)` complex128 | Reconstructed complex MRI images across all frames. |
-| `mri_magnitude.npy` | `(41, 103, 86)` float64 | Magnitude images ($|S|$). |
-| `mri_phase.npy` | `(41, 103, 86)` float64 | Phase images ($\arg(S)$ in $[-\pi, \pi]$). |
-| `frequency_shift.npy` | `(41, 103, 86)` float64 | Heat-induced frequency shift maps $\Delta f_{\text{heat}}$ in Hz. |
-| `gre_sequence.seq` | Pulseq v1.4+ file | Generated PyPulseq sequence file. |
-| `mri_preview.png` | 6-panel PNG | Diagnostic figure showing baseline, peak heating, phase difference, PRF shift, and tumor time-series. |
+| `kspace.h5` | `(41, 103, 86)` complex | `kspace` (with noise) and `kspace_clean`, **centered**; frame times `t`, TE, TR, flip angle, B0, matrix, FOV; attribute `simulator` says which simulator made it. |
+| `mri_images.npy` | `(41, 103, 86)` complex | Reconstructed complex images (with noise). |
+| `mri_magnitude.npy`, `mri_phase.npy` | `(41, 103, 86)` | Magnitude and phase (`[-pi, pi]`). |
+| `frequency_shift.npy` | `(41, 103, 86)` | Heat-induced frequency shift in Hz (the answer for the phase). |
+| `static_b0.npy` | `(103, 86)` | Static field error map in Hz. |
+| `gre_sequence.seq` | Pulseq file | The sequence that was simulated. |
+| `mri_preview.png` | figure | Baseline image and phase, heated image, phase difference, PRF shift, tumor time curve. |
 
 ## How to use these outputs
 
@@ -232,9 +276,9 @@ with h5py.File("results/baseline/kspace.h5", "r") as f:
     TE = f["TE"][()]                      # echo time in seconds (0.02 s)
     B0 = f["B0"][()]                      # field in Tesla (3.0 T)
 
-# Reconstruct complex images if starting from k-space:
-# Note: k-space convention is unshifted (DC at [0,0]), reconstructed via:
-images = np.fft.ifft2(kspace, axes=(-2, -1), norm="ortho")
+# Reconstruct complex images if starting from k-space (k-space is CENTERED):
+from mri.kspace import kspace_to_image
+images = kspace_to_image(kspace)
 
 # Option B: Or directly load pre-reconstructed complex images:
 images = np.load("results/baseline/mri_images.npy")
@@ -266,7 +310,9 @@ The experiment list is in the work-division document.
 - Thermal tissue properties are approximate literature values.
 - Skull is not modeled (no signal in the phantom); heat equation uses the soft tissues only.
 - Field error amplitude (20 Hz), drift rate (0.02 Hz/s) and breathing amplitude (2 mm) are chosen values.
-- Temperature is assumed constant during one image acquisition.
+- Temperature is assumed constant during one image acquisition (frame k sees `temp_true[k]`).
+- Simulators: one spin column of 256 isochromats per 2 mm voxel; the Python Bloch simulator
+  uses an instantaneous (hard) RF pulse, so the slice profile is not modeled (Koma models it).
 - PRF coefficient: -0.01 ppm/degC (the paper reports -0.009 to -0.01).
 - No fat or tissue-property changes during coagulation are modeled in the heat equation.
 

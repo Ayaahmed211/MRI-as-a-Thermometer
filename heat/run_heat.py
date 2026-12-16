@@ -81,6 +81,6 @@ def run_heat(cfg, out=None, show=False):
 
 
 if __name__ == "__main__":
-    with open("configs/baseline.yaml") as f:
+    with open("configs/baseline.yaml", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     run_heat(cfg, out=Path("results") / cfg["name"], show=True)

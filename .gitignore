@@ -1,0 +1,12 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Local virtual environment
+.venv/
+
+# Generated outputs: everyone regenerates them with run_pipeline.py (see README)
+results/
+
+# Temporary config written by run_mri_stage for the Julia run
+current_run_cfg.yaml

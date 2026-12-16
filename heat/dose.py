@@ -78,7 +78,7 @@ if __name__ == "__main__":
     print(f"37 C for 1 min  : {d:.2e} (should be tiny: body temperature does no damage)")
 
     import yaml
-    with open("configs/baseline.yaml") as f:
+    with open("configs/baseline.yaml", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     print("\n--- real result (baseline) ---")
     run_dose(cfg, Path("results") / cfg["name"])

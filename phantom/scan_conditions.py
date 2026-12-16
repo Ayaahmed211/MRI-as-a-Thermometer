@@ -8,7 +8,11 @@ from scipy import ndimage
 def add_noise(kspace, snr, seed=0, ref_mask=None):
     """Add complex Gaussian noise to k-space so the image SNR equals `snr`."""
     rng = np.random.default_rng(seed)
-    img = np.fft.ifft2(kspace, axes=(-2, -1), norm="ortho")
+    # k-space is stored centered (DC at [Ny//2, Nx//2], see mri/kspace.py), so the
+    # shifts are needed for ref_mask to line up with the right image pixels.
+    # (Written inline: importing mri.kspace here would be a circular import.)
+    ax = (-2, -1)
+    img = np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(kspace, axes=ax), axes=ax, norm="ortho"), axes=ax)
     mag = np.abs(img)
     mag0 = mag[0] if mag.ndim == 3 else mag
     if ref_mask is None:
@@ -93,12 +97,14 @@ if __name__ == "__main__":
     # ---- test 1: noise ----
     print("--- noise test ---")
     clean_img = d["PD"] * valid
-    k = np.fft.fft2(clean_img, norm="ortho")
+    # centered k-space convention (same as mri/kspace.py)
+    ax = (-2, -1)
+    k = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(clean_img, axes=ax), axes=ax, norm="ortho"), axes=ax)
     lab = d["label"]
     wm = lab == np.bincount(lab[valid]).argmax()
     for want in (10, 25, 50, 100):
         noisy_k = add_noise(k, want, seed=1, ref_mask=wm)
-        noisy_img = np.fft.ifft2(noisy_k, norm="ortho")
+        noisy_img = np.fft.fftshift(np.fft.ifft2(np.fft.ifftshift(noisy_k, axes=ax), axes=ax, norm="ortho"), axes=ax)
         measured = np.abs(clean_img)[wm].mean() / np.std((noisy_img - clean_img).real)
         print(f"wanted SNR {want:>3}   measured SNR {measured:6.1f}")
 

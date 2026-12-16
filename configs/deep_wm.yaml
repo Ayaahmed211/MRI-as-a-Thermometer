@@ -6,8 +6,9 @@ field_T: 3.0                    # المجال المغناطيسي بالتسل
 
 sequence:                       # اعدادات التصوير (شغل العضو 3)
   TE_ms: 20
-  TR_ms: 30
+  TR_ms: 29                     # 103 lines x 29 ms = 2.987 s, fits in one 3 s frame
   flip_deg: 20
+  dummy_scans: 80              # TRs without ADC before each image, to reach steady state
   slice_thickness_mm: 5.0
   matrix_y: 103
   matrix_x: 86
@@ -29,5 +30,16 @@ scan:                           # المشاكل اللي بنضيفها (شغل
   b0_inhomogeneity: true        # خطأ المجال الثابت
   b0_amp_hz: 20.0
   b0_drift_hz_per_s: 0.0        # انجراف المجال (0 = بدون)
+
+recon:                          # Member 4: phase -> temperature
+  unwrap: temporal              # temporal | spatial | none
+  drift: plane                  # plane | mean | none
+  alpha_ppm: -0.01              # PRF coefficient (paper: -0.009 to -0.01)
+  mask_n_sigma: 8               # keep pixels with baseline magnitude > 8 x noise
+  ref_margin_mm: 25             # drift reference = tissue farther than this from the focus
+  ablation_cem43_min: 240
+
+simulator: koma                 # koma (Julia) | bloch (Python, runs the .seq) | analytic (fast formula); koma falls back to bloch without Julia
+spins_per_voxel: 256            # spins through the slice so the spoiler works; 256 needed for long-T2 tissue (Test 17)
 
 seed: 0                         # رقم ثابت عشان النتايج تتكرر نفسها
