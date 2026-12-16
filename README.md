@@ -16,7 +16,7 @@ simulation we know the true temperature.
 | 1. Virtual patient, scan conditions, pipeline driver | Member 1 | Done |
 | 2. Heat model, thermal dose, true ablation zone | Member 2 | Done (report section left) |
 | 3. MRI sequence and simulation (Pypulseq + KomaMRI) | Member 3 | Done |
-| 4. Reconstruction and PRF thermometry | Member 4 | To do |
+| 4. Reconstruction and PRF thermometry | Member 4 | Done (incl. motion correction) |
 | 5. Evaluation, experiments, figures, animation | Member 5 | To do |
 
 ### Fixes after the review of blocks 1-3 (branch `fixes/members-1-3`)
@@ -44,7 +44,7 @@ pip install -r requirements.txt
 python run_pipeline.py --config configs/baseline.yaml
 ```
 
-This runs stages 1, 2, and 3 for real (stages 4 and 5 print "not implemented yet") and writes
+This runs stages 1 to 4 for real (stage 5 prints "not implemented yet") and writes
 everything to `results/baseline/`. The `results/` folder is **not** in Git, so everyone
 generates it locally with the command above.
 
@@ -60,7 +60,7 @@ configs/        one yaml file per experiment (all numbers live here)
 phantom/        Member 1: virtual brain, tumor, noise / motion / field-error tools
 heat/           Member 2: thermal properties, bioheat solver, heat source, thermal dose
 mri/            Member 3: pulse sequence design, scanner simulation, validation tests
-recon/          Member 4 (empty for now)
+recon/          Member 4: k-space -> image -> phase difference -> temperature, dose, ablation
 eval/           Member 5 (empty for now)
 results/        generated output, not in Git
 run_pipeline.py runs the five stages in order from a config file
@@ -145,7 +145,15 @@ Test results:
 Default values and assumptions (all in the config): motion amplitude 2 mm, breathing period
 4 s, along the row axis; field error 20 Hz; drift 0.02 Hz/s (set to 0 in the baseline).
 Because the breathing period (4 s) and frame time (3 s) do not match, the brain is scanned in
-only 4 repeating positions (0, -2, 0, +2 mm).
+only 4 repeating positions (0, -2, 0, +2 mm). `configs/head_motion.yaml` uses 4.4 s instead, so
+every frame catches a different position.
+
+Two motion options were added for the motion-correction experiment (Member 4):
+- `b0_moves_with_tissue` (default `true`, the old behavior): `false` keeps the field error fixed
+  in the scanner (shim residual) while the head moves through it.
+- `baseline_library_frames` (default 0): extra 37 degC images every `frame_dt_s` before heating
+  (t < 0), saved as `library_kspace` / `library_t` in `kspace.h5`; used by multi-baseline.
+  (Python simulators only; with `simulator: koma` and a library, the Python Bloch one is used.)
 
 ## Member 2: heat model and ground truth (`heat/`)
 
@@ -260,6 +268,85 @@ constants) are played with the ADC off before each image (Nishimura ch. 7.4).
 | `static_b0.npy` | `(103, 86)` | Static field error map in Hz. |
 | `gre_sequence.seq` | Pulseq file | The sequence that was simulated. |
 | `mri_preview.png` | figure | Baseline image and phase, heated image, phase difference, PRF shift, tumor time curve. |
+
+## Member 4: reconstruction and PRF thermometry (`recon/thermometry.py`)
+
+Stage 4 of `run_pipeline.py`. Settings in the `recon:` block of the config.
+
+| Step | What it does | Reference |
+|---|---|---|
+| 1. Reconstruction | centered 2D inverse DFT of every frame (`kspace_to_image`) | Nishimura 5.7.3 |
+| 2. Mask | keep pixels with baseline magnitude > 8 x noise (noise from the image corners); drop fat | phase noise = sigma/A (paper Eq. 18); fat has no PRF shift (paper p. 9-10) |
+| 3. Phase difference | `arg(S_k * conj(S_0))`: B0 errors, coil phase and fat shift cancel | paper Eq. 16 |
+| 4. Unwrapping | `temporal` (sum of frame-to-frame changes, each < 0.5 rad here), `spatial` (scikit-image), `none` | needed: 28 degC > the 19.6 degC that fits in +-pi at 3 T, TE 20 ms |
+| 5. Drift correction | `plane` (fit a + bx + cy), `mean`, `none`, in tissue > 25 mm from the planned focus | paper p. 11 |
+| 6. Temperature | `dT = dphi / (2 pi gamma_bar alpha B0 TE)`, alpha = -0.01 ppm/degC | paper Eq. 16 |
+| 7. Dose, ablation | CEM43 with `heat.dose.cem43`, ablation where >= 240 min | paper p. 2 |
+
+Motion correction (`recon: motion:`, paper p. 13-15):
+
+| Setting | What it does |
+|---|---|
+| `motion: none` | single baseline (frame 0) |
+| `motion: multibaseline` | every frame uses the library baseline whose magnitude matches it best (compared away from the focus) |
+| `motion: referenceless` | no baseline: the background phase of each frame is fitted with a 2nd-order polynomial on a 20-34 mm ring around the planned focus and subtracted; temperature only inside 34 mm |
+| `register: true` (default) | the shift of each frame is found by cross-correlating the magnitude with frame 0, and the temperature map is moved back, so the dose is added up in the same tissue (shift is exactly 0 without motion, so nothing changes then) |
+| `magnitude_tolerance: 0.2` | a pixel whose magnitude changed > 20% from its baseline has other tissue in it now: its phase is not used in that frame |
+| `fat_margin_mm: 4` | also drop tissue within 4 mm of fat: with motion its fat fraction changes, and fat (-3.4 ppm) swamps the PRF change |
+
+The drift plane is fitted robustly (points beyond 3 robust SDs are dropped and the fit repeated),
+because edge pixels with motion errors otherwise tilt it. `python -m recon.validate_recon` checks
+all of these on synthetic images with a known answer (8 checks).
+
+Outputs in `results/<name>/`: `temp_est.npy` (degC, 37 outside the mask), `dT_est.npy` (NaN outside
+the mask), `cem43_est.npy`, `ablation_est.npy`, `recon_mask.npy`, `recon_preview.png`.
+
+First results (Python Bloch data, SNR 50, 3 T, TE 20 ms; RMSE over all frames in the tumor):
+
+| Scenario | Unwrap / drift | RMSE tumor | Bias unheated | Precision unheated | Ablation (est vs true px) |
+|---|---|---|---|---|---|
+| baseline | none / none | 12.97 degC | 0.00 | 0.23 degC | 21 vs 21 |
+| baseline | temporal / plane | 0.28 degC | 0.00 | 0.23 degC | 21 vs 21 |
+| narrow_focus | temporal / plane | 0.30 degC | 0.00 | 0.23 degC | 9 vs 9 (under-treated tumor seen) |
+| mild | temporal / plane | 0.19 degC | 0.00 | 0.23 degC | 0 vs 0 |
+| drift 0.02 Hz/s | temporal / none | 1.04 degC | -0.94 degC | 0.61 degC | 19 vs 21 |
+| drift 0.02 Hz/s | temporal / plane | 0.27 degC | 0.00 | 0.24 degC | 21 vs 21 |
+| motion 2 mm | temporal / plane | 1.96 degC | 0.00 | 3.16 degC | 200 vs 21 |
+
+Motion correction, `configs/head_motion.yaml` (2 mm head motion, period 4.4 s, field fixed in the
+scanner, 10-image library; Python Bloch data). One step added per row; error over unheated tissue:
+
+| Method | RMSE tumor | median / p95 error unheated | Pixels monitored | Ablation est vs true (false in brain / scalp) |
+|---|---|---|---|---|
+| 1. single baseline, temporal unwrap (old) | 1.97 | 0.16 / 1.30 | 6262 | 250 vs 21 (139 / 90) |
+| 2. + spatial unwrap | 1.97 | 0.16 / 1.19 | 6262 | 509 vs 21 (191 / 297) |
+| 3. + registration | 0.68 | 0.15 / 0.89 | 5901 | 236 vs 21 (46 / 169) |
+| 4. + magnitude check, fat margin | 0.65 | 0.12 / 0.43 | 4641 | 44 vs 21 (16 / 7) |
+| 5. **multi-baseline** + 2, 3, 4 (config default) | 0.65 | 0.12 / 0.44 | 5201 | **21 vs 21 (0 / 0)** |
+| 6. referenceless + 3 | 0.68 | 0.14 / 1.28 | 886 | 21 vs 21 (0 / 0) |
+| 7. referenceless + 3, 4 | 0.64 | 0.13 / 1.25 | 886 | 21 vs 21 (0 / 0) |
+
+What this shows:
+- Temporal unwrapping is wrong with motion (a pixel's tissue changes between frames, the jumps
+  add up as false 2 pi steps): use spatial unwrapping.
+- Registration is the biggest single gain: without it the dose is added up in the wrong tissue.
+- Single baseline still leaves false ablation (pixels where other tissue moved in); the
+  multi-baseline library removes it and keeps more pixels usable (5201 vs 4641).
+- Referenceless needs no baseline and gets the ablation right, but only near the target, and its
+  error is larger in CSF: at 37 degC the Bloch images show a +1.1 degC phase offset in CSF that is
+  not smooth, so the polynomial cannot remove it (the analytic model does not have this offset).
+- Remaining limit: tumor RMSE 0.65 vs 0.28 without motion. Registration is 0.22 px off (rms),
+  always toward a whole pixel, because the simulator moves the 2 mm phantom with linear
+  interpolation (`shift_map`); next to the 8 degC/pixel slope of the hot spot that is +-1.5 degC.
+  A finer simulation grid would fix this.
+- The scalp is mostly excluded by the fat margin: with motion, it cannot be monitored reliably
+  without fat suppression.
+
+Notes for Member 5: Dice stays 1.00 even without unwrapping (the dose saturates), so also report
+temperature errors; Dice is undefined when both zones are empty (mild); all configs use `seed: 0`,
+so every scenario has the same noise (fair for comparing methods, but use several seeds for noise
+statistics); with motion, `temp_true` is the temperature of the tissue in its frame-0 position, and
+with `register: true` the estimate is in the same position, so they can be compared directly.
 
 ## How to use these outputs
 

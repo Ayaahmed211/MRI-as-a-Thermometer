@@ -67,18 +67,20 @@ def hz_per_degC(B0_T, alpha_ppm=-0.01):
     return alpha_ppm * 1e-6 * 42.58e6 * B0_T
 
 
-def b0_map(valid, pixel_size_m, amp_hz=20.0, smooth_mm=50.0, seed=0):
+def b0_map(valid, pixel_size_m, amp_hz=20.0, smooth_mm=50.0, seed=0, masked=True):
     """Static smooth field error (Hz) for every pixel (zero outside the brain).
 
     amp_hz    : largest error in the brain (an assumption: tens of Hz after shimming)
     smooth_mm : how smooth it is (bigger = smoother)
+    masked    : False returns the field everywhere (same values inside the brain), needed
+                when the head moves through a field that stays fixed in the scanner
     """
     rng = np.random.default_rng(seed)
     sigma_pix = smooth_mm / (pixel_size_m * 1000)
     f = ndimage.gaussian_filter(rng.standard_normal(valid.shape), sigma_pix, mode="reflect")
     f = f - f[valid].mean()
     f = f * (amp_hz / np.abs(f[valid]).max())
-    return f * valid
+    return f * valid if masked else f
 
 
 def b0_drift(t, rate_hz_per_s=0.02):

@@ -25,7 +25,8 @@ def stage3_mri(cfg, out):
 
 
 def stage4_recon(cfg, out):
-    print("  [not implemented yet]  Member 4: phase -> temperature map")
+    from recon.thermometry import run_recon
+    run_recon(cfg, out)
 
 
 def stage5_eval(cfg, out):

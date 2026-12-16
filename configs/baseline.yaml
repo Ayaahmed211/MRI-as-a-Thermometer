@@ -30,6 +30,8 @@ scan:                           # المشاكل اللي بنضيفها (شغل
   b0_inhomogeneity: true        # خطأ المجال الثابت
   b0_amp_hz: 20.0
   b0_drift_hz_per_s: 0.0        # انجراف المجال (0 = بدون)
+  b0_moves_with_tissue: true    # with motion: true = field moves with the head, false = fixed in the scanner
+  baseline_library_frames: 0    # extra 37 degC baselines before heating (multi-baseline motion correction)
 
 recon:                          # Member 4: phase -> temperature
   unwrap: temporal              # temporal | spatial | none
@@ -38,6 +40,13 @@ recon:                          # Member 4: phase -> temperature
   mask_n_sigma: 8               # keep pixels with baseline magnitude > 8 x noise
   ref_margin_mm: 25             # drift reference = tissue farther than this from the focus
   ablation_cem43_min: 240
+  motion: none                  # none | multibaseline (needs scan: baseline_library_frames) | referenceless
+  register: true                # move every map back to the baseline position before the dose
+  magnitude_tolerance: null     # e.g. 0.2 with motion: drop pixels whose magnitude changed > 20% (other tissue moved in)
+  fat_margin_mm: 0              # e.g. 4 with motion: also drop tissue this close to fat (fat fraction changes)
+  referenceless_inner_mm: 20    # referenceless: fit ring outside the heated zone ...
+  referenceless_outer_mm: 34    # ... and up to this radius
+  referenceless_order: 2        # polynomial order of the background phase
 
 simulator: koma                 # koma (Julia) | bloch (Python, runs the .seq) | analytic (fast formula); koma falls back to bloch without Julia
 spins_per_voxel: 256            # spins through the slice so the spoiler works; 256 needed for long-T2 tissue (Test 17)

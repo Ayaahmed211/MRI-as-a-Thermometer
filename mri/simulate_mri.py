@@ -191,9 +191,10 @@ def run_mri_simulation(
 
     if scan_cfg.get("b0_inhomogeneity", True):
         amp_hz = float(scan_cfg.get("b0_amp_hz", 20.0))
-        static_b0 = b0_map(valid, pixel_size_m=pixel_size_m, amp_hz=amp_hz, seed=seed)
+        b0_field = b0_map(valid, pixel_size_m=pixel_size_m, amp_hz=amp_hz, seed=seed, masked=False)
     else:
-        static_b0 = np.zeros_like(valid, dtype=float)
+        b0_field = np.zeros_like(valid, dtype=float)
+    static_b0 = b0_field * valid
 
     # Save static B0 field map so both Python and KomaMRI simulations share it
     np.save(out_dir / "static_b0.npy", static_b0)
@@ -212,6 +213,10 @@ def run_mri_simulation(
 
     motion_enabled = bool(scan_cfg.get("motion", False))
     motion_amp_mm = float(scan_cfg.get("motion_amp_mm", 2.0))
+    # true : the field error moves with the head (it comes from the head's own susceptibility)
+    # false: it stays in the scanner (shim residual); the head moves through it, so a moved
+    #        pixel sees a different field. Reality is a mix (paper p. 13-14).
+    b0_moves = bool(scan_cfg.get("b0_moves_with_tissue", True))
     breathing_period_s = float(scan_cfg.get("breathing_period_s", 4.0))
 
     if engine not in ("bloch", "analytic"):
@@ -220,21 +225,17 @@ def run_mri_simulation(
     print(f"  Python simulator: {engine}" + (f" ({spins_z} spins/voxel)" if engine == "bloch" else ""))
     print(f"  Simulating {num_frames} acquisition frames (1 baseline + {num_frames - 1} dynamic)...")
 
-    for k in range(num_frames):
-        t_k = float(t_true[k])
-
-        # Temperature map for frame k (frame 0 = baseline before heating, 37 °C)
-        if k == 0:
-            t_frame = np.full((matrix_y, matrix_x), 37.0, dtype=float)
-        else:
-            t_frame = temp_true[k]
-
+    def simulate_at(t_k, t_frame):
+        """One image acquired around time t_k with true temperature map t_frame."""
         # Apply breathing displacement if enabled
         if motion_enabled:
             dy_mm = float(breathing_shift(t_k, amp_mm=motion_amp_mm, period_s=breathing_period_s))
             phantom_current = apply_motion(phantom_base, dy_mm=dy_mm, dx_mm=0.0)
             t_frame_current, _ = shift_map(t_frame, valid, dy_mm=dy_mm, dx_mm=0.0, pixel_size_m=pixel_size_m)
-            b0_current, _ = shift_map(static_b0, valid, dy_mm=dy_mm, dx_mm=0.0, pixel_size_m=pixel_size_m)
+            if b0_moves:
+                b0_current, _ = shift_map(static_b0, valid, dy_mm=dy_mm, dx_mm=0.0, pixel_size_m=pixel_size_m)
+            else:
+                b0_current = b0_field * phantom_current["valid"]
         else:
             phantom_current = phantom_base
             t_frame_current = t_frame
@@ -259,11 +260,29 @@ def run_mri_simulation(
                 df_total_hz=df_total,
                 seq_meta=seq_meta,
             )
+        return k_clean, img_clean, df_heat, df_total
 
+    for k in range(num_frames):
+        t_k = float(t_true[k])
+        # Frame 0 = baseline before heating, 37 degC
+        t_frame = np.full((matrix_y, matrix_x), 37.0) if k == 0 else temp_true[k]
+        k_clean, img_clean, df_heat, df_total = simulate_at(t_k, t_frame)
         kspace_clean[k] = k_clean
         images_clean[k] = img_clean
         df_heat_all[k] = df_heat
         df_total_all[k] = df_total
+
+    # 5b. Optional baseline library (for multi-baseline motion correction, Member 4):
+    # extra 37 degC images acquired every frame_dt_s BEFORE heating (t < 0), so the
+    # patient is caught at different positions of the motion cycle (paper p. 14).
+    n_lib = int(scan_cfg.get("baseline_library_frames", 0))
+    frame_dt = float(cfg.get("frame_dt_s", 3.0))
+    t_lib = -frame_dt * np.arange(n_lib, 0, -1, dtype=float)
+    kspace_lib_clean = np.zeros((n_lib, matrix_y, matrix_x), dtype=complex)
+    if n_lib:
+        print(f"  Simulating {n_lib} baseline-library frames before heating (t = {t_lib[0]:.0f} .. {t_lib[-1]:.0f} s)...")
+    for j, t_j in enumerate(t_lib):
+        kspace_lib_clean[j] = simulate_at(float(t_j), np.full((matrix_y, matrix_x), 37.0))[0]
 
     # 6. Noise Addition in K-Space (After Simulation)
     snr_req = scan_cfg.get("snr", None)
@@ -277,9 +296,15 @@ def run_mri_simulation(
         ref_mask = (phantom_base["label"] == wm_label) & valid & (~phantom_base.get("fat_mask", np.zeros_like(valid)))
 
         kspace_noisy = add_noise(kspace_clean, snr=float(snr_req), seed=seed, ref_mask=ref_mask)
+        if n_lib:
+            # frame 0 goes first only so the noise level is calibrated exactly as above;
+            # a different seed gives the library its own, independent noise.
+            kspace_lib = add_noise(np.concatenate([kspace_clean[:1], kspace_lib_clean]),
+                                   snr=float(snr_req), seed=seed + 1, ref_mask=ref_mask)[1:]
         mri_images = kspace_to_image(kspace_noisy)
     else:
         kspace_noisy = kspace_clean.copy()
+        kspace_lib = kspace_lib_clean.copy()
         mri_images = images_clean.copy()
 
     mri_magnitude = np.abs(mri_images)
@@ -292,6 +317,9 @@ def run_mri_simulation(
         h5f.create_dataset("kspace", data=kspace_noisy, compression="gzip")
         h5f.create_dataset("kspace_clean", data=kspace_clean, compression="gzip")
         h5f.create_dataset("t", data=t_true)
+        if n_lib:
+            h5f.create_dataset("library_kspace", data=kspace_lib, compression="gzip")
+            h5f.create_dataset("library_t", data=t_lib)
 
         # Datasets & attributes for easy loading by Member 4
         h5f.create_dataset("TE", data=te_s)
@@ -457,6 +485,9 @@ def run_mri_stage(cfg: Dict[str, Any], out: Path) -> None:
     julia_bin = find_julia_executable() if preferred_sim == "koma" else None
     if preferred_sim == "koma" and julia_bin is None:
         print("  [Note] Julia not found: using the Python Bloch simulator (runs the same .seq file).")
+    if julia_bin is not None and int(cfg.get("scan", {}).get("baseline_library_frames", 0)) > 0:
+        julia_bin = None      # simulate_koma.jl does not write the baseline library
+        print("  [Note] baseline_library_frames is only simulated in Python: using the Python Bloch simulator.")
 
     if julia_bin is not None:
         print(f"  Stage 3: Running KomaMRI.jl Bloch simulator via Julia ({julia_bin})...")
