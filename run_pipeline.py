@@ -5,7 +5,7 @@ import numpy as np
 import yaml
 
 
-# ---------- the five stages (only stage 1 is real for now) ----------
+# ---------- the five stages ----------
 def stage1_phantom(cfg, out):
     d = np.load(cfg["phantom"])
     print("  phantom loaded, grid =", d["PD"].shape,
@@ -30,7 +30,8 @@ def stage4_recon(cfg, out):
 
 
 def stage5_eval(cfg, out):
-    print("  [not implemented yet]  Member 5: errors, plots, animation")
+    from eval.evaluate import run_eval
+    run_eval(cfg, out)
 
 
 STAGES = [
@@ -46,6 +47,8 @@ STAGES = [
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True, help="path to a yaml file")
+    parser.add_argument("--stages", default="12345",
+                        help="which stages to run, e.g. 45 to redo recon + evaluation on saved data")
     args = parser.parse_args()
 
     with open(args.config, encoding="utf-8") as f:
@@ -55,7 +58,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     print("experiment:", cfg["name"], "| B0 =", cfg["field_T"], "T | SNR =", cfg["scan"]["snr"])
-    for title, stage in STAGES:
+    for i, (title, stage) in enumerate(STAGES, start=1):
+        if str(i) not in args.stages:
+            continue
         print("\nstage", title)
         stage(cfg, out)
     print("\ndone. results folder:", out)

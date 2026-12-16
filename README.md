@@ -17,7 +17,7 @@ simulation we know the true temperature.
 | 2. Heat model, thermal dose, true ablation zone | Member 2 | Done (report section left) |
 | 3. MRI sequence and simulation (Pypulseq + KomaMRI) | Member 3 | Done |
 | 4. Reconstruction and PRF thermometry | Member 4 | Done (incl. motion correction) |
-| 5. Evaluation, experiments, figures, animation | Member 5 | To do |
+| 5. Evaluation, experiments, figures, animation | Member 5 | Done (metrics, error maps, animation, parameter comparison) |
 
 ### Fixes after the review of blocks 1-3 (branch `fixes/members-1-3`)
 
@@ -61,7 +61,8 @@ phantom/        Member 1: virtual brain, tumor, noise / motion / field-error too
 heat/           Member 2: thermal properties, bioheat solver, heat source, thermal dose
 mri/            Member 3: pulse sequence design, scanner simulation, validation tests
 recon/          Member 4: k-space -> image -> phase difference -> temperature, dose, ablation
-eval/           Member 5 (empty for now)
+eval/           Member 5: metrics vs the true temperature, error-map figure, animation
+experiments/    paper checks (Rieke & Butts Pauly 2008) and the parameter comparison
 results/        generated output, not in Git
 run_pipeline.py runs the five stages in order from a config file
 ```
@@ -360,7 +361,8 @@ What this shows:
 - Registration is needed so the dose is added up in the right tissue, but alone it is not enough.
 - Single baseline leaves hundreds of false ablation pixels (other tissue moved in, fat). The
   multi-baseline library brings the unheated error to the static level (median 0.15 degC) and the
-  ablation zone to 21 vs 21 (3 pixels shifted).
+  ablation zone to 21 vs 21 pixels; these are not the same 21: 3 tumor-edge pixels are missed and
+  3 false pixels sit at the edge of the head, where tissue moves in and out of the image (Dice 0.86).
 - Referenceless needs no baseline and gets the ablation zone right, but only near the target, and
   it is biased where the image phase is not smooth (CSF: about +1.3 degC, from imperfect RF spoiling).
 - What is left (tumor RMSE ~1.5 vs 0.42 without motion) is motion DURING the image: the hot spot
@@ -371,6 +373,72 @@ What this shows:
 - The scalp is mostly excluded by the fat margin: with motion it cannot be monitored reliably
   without fat suppression.
 - (Earlier 2 mm Bloch data, motion only between images: multi-baseline 21 vs 21, RMSE 0.65.)
+
+## Member 5: evaluation (`eval/evaluate.py`, stage 5)
+
+`python run_pipeline.py --config configs/<name>.yaml` now runs all five stages; `--stages 5`
+re-runs only the evaluation on saved results (`--stages 45`: recon + evaluation). Output in
+`results/<name>/`: `metrics.json`, `eval_error_maps.png`, `eval_animation.gif`.
+
+Metrics (MR - true temperature; frame 0 is the baseline and is left out):
+
+| Metric | Definition |
+|---|---|
+| RMSE tumor / around tumor | inside the tumor / in a ring up to 5 mm outside it, all frames (target about 1 degC) |
+| precision, bias | std and mean of the error in unheated tissue (true rise < 0.5 degC, 3 px margin) |
+| precision WM | the same on unheated white matter only: a fixed tissue, so it can be compared with Eq. 18 |
+| peak | tumor mean at the hottest frame, MR vs true |
+| Dice, false, missed | ablation zone (CEM43 >= 240 min) overlap; Dice is n/a when both zones are empty |
+
+| Scenario | RMSE tumor | RMSE around | precision / bias | peak MR vs true | ablation MR vs true (false, missed), Dice |
+|---|---|---|---|---|---|
+| baseline | 0.43 | 0.28 | 0.26 / -0.00 | 57.4 vs 57.9 | 21 vs 21 (0, 0), 1.00 |
+| narrow_focus | 0.50 | 0.25 | 0.26 / -0.00 | 53.1 vs 53.6 | 9 vs 9 (0, 0), 1.00 |
+| mild | 0.20 | 0.21 | 0.26 / -0.00 | 42.9 vs 43.0 | 0 vs 0, n/a |
+| deep_wm | 0.42 | 0.27 | 0.26 / -0.00 | 57.5 vs 58.0 | 21 vs 21 (0, 0), 1.00 |
+| head_motion (multi-baseline) | 1.51 | 1.19 | 0.66 / -0.01 | 55.6 vs 57.9 | 21 vs 21 (3, 3), 0.86 |
+
+What the evaluation shows:
+- Without motion the 1 degC target is met everywhere. The peak is read 0.5 degC low: the MR
+  value equals the true map blurred by about half a pixel (2 mm voxel, PSF) plus the temperature
+  change during the 3 s image. Even without any noise the tumor RMSE is 0.43 degC: at SNR 50 the
+  error in the small tumor (1 cm, only 5 pixels across) is set by resolution, not by noise.
+- With motion the target is missed in and around the tumor (1.5 / 1.2 degC): the error map shows
+  a red/blue pair at the tumor edge (sub-pixel misregistration of a steep hot spot) and spikes in
+  time where the head moves during an image. The ablation zone has the right size but 3 tumor-edge
+  pixels are missed and 3 false pixels sit at the edge of the head.
+- Dice alone hides errors (1.00 with a 0.5 degC low peak, 0.86 for 6 wrong pixels); the false and
+  missed pixel counts say what matters clinically (healthy tissue destroyed / tumor left alive).
+
+### Parameter comparison (`python experiments/compare_parameters.py`, about 10 min the first time)
+
+Noise is varied by adding new noise (5 seeds) to the noise-free k-space of the baseline run, so
+only the noise changes. TE 10/15 ms and 1.5 T are simulated again (same heating and timing). For
+TE the absolute scanner noise is kept (relative noise would hide that a short TE has more signal).
+1.5 T uses the KomaMRI 1.5 T tissue values (`TISSUES_1P5T` in `mri/fine_sim.py`). Figure
+`docs/figures/compare_parameters.png`, full table `docs/figures/compare_table.txt`.
+
+| Case | precision WM | precision unheated | RMSE tumor | RMSE around | Dice |
+|---|---|---|---|---|---|
+| SNR 12.5 / 25 / 50 / 100 | 0.73 / 0.36 / 0.18 / 0.09 | 0.77 / 0.45 / 0.26 / 0.16 | 0.81 / 0.55 / 0.46 / 0.44 | 0.82 / 0.45 / 0.28 / 0.22 | 0.99 / 1 / 1 / 1 |
+| no noise | 0.00 | 0.00 | 0.43 | 0.19 | 1.00 |
+| TE 10 / 15 / 20 ms | 0.30 / 0.22 / 0.18 | 0.46 / 0.33 / 0.26 | 0.58 / 0.52 / 0.46 | 0.40 / 0.32 / 0.28 | 1 |
+| 1.5 T, same SNR (50) | 0.34 | 0.54 | 0.49 | 0.42 | 1 |
+| 1.5 T, SNR 25 (SNR ~ B0) | 0.68 | 0.89 | 0.72 | 0.78 | 1 |
+| 3 T, 2 mm motion, multi-baseline | 0.23 | 0.66 | 1.51 | 1.19 | 0.86 |
+
+(degC, mean over 5 noise seeds; std 0.00-0.07, see the table file.)
+
+- Noise: white-matter precision halves exactly when the SNR doubles (Eq. 18). The all-tissue value
+  falls more slowly because the recon mask keeps more weak, noisy pixels at high SNR (5020 px at
+  SNR 12.5, 7062 px without noise). The tumor RMSE flattens at the 0.43 degC resolution limit.
+- Echo time: TE 10 ms is 1.66x and TE 15 ms 1.21x noisier than TE 20 ms, as Eq. 19 predicts
+  (TE exp(-TE/T2*), WM T2* 53 ms): 0.30 and 0.22 predicted, 0.30 and 0.22 measured.
+- Field: at the same image SNR, 1.5 T is 1.9x noisier (the PRF shift in Hz is half, Eq. 16); with
+  SNR proportional to B0 as well it is 3.8x noisier (4x expected). The tumor RMSE changes less
+  because it is partly the resolution limit; the ablation zone is still found (Dice 1.00): with a
+  65 degC peak the dose threshold is crossed far above the noise.
+- Motion is the largest error source of all (tumor RMSE 1.5 vs 0.46), larger than going to 1.5 T.
 
 ## Paper vs our results (`python experiments/paper_checks.py`)
 
@@ -387,7 +455,7 @@ in `docs/figures/` (see below).
 | p. 10, 12: fat has no PRF shift; fat partial volume gives over- or underestimation depending on TE | next to fat, typical error -0.71 degC at TE 18.85 ms and +0.15 degC at TE 20 ms (half a fat-water cycle apart); far from fat < 0.5 degC |
 | p. 11: field drift looks like heating; a fitted plane removes it | 0.02 Hz/s drift: -0.94 degC average bias over the 120 s without correction (theory -0.94; -1.88 at the end), 0.00 with the plane |
 | p. 13-14, Fig. 6: motion breaks baseline subtraction | single baseline: 243 ablated pixels instead of 21 |
-| p. 14: multi-baseline library | unheated error back to the static level, ablation 21 vs 21 (3 pixels shifted) |
+| p. 14: multi-baseline library | unheated error back to the static level, ablation 21 vs 21 px (3 missed at the tumor edge, 3 false at the head edge; Dice 0.86) |
 | p. 15: referenceless, no baseline | ablation 21 vs 21 near the target; biased where the phase is not smooth (CSF) |
 
 ### Figures for the report (`docs/figures/`, copies of the outputs above)
@@ -403,6 +471,11 @@ in `docs/figures/` (see below).
 | `eq19_te_sweep.png` | Eq. 19: temperature noise vs TE, best TE = T2* |
 | `p12_fat_partial_volume.png` | p. 12: error next to fat at two TEs half a fat-water cycle apart |
 | `paper_checks.txt` | printout of `experiments/paper_checks.py` |
+| `eval_baseline.png` | Member 5, baseline: error maps over time, per-pixel RMS error, error curves, tumor curve, metrics |
+| `eval_head_motion.png` | the same with 2 mm head motion (multi-baseline correction) |
+| `animation_baseline.gif` | MR image of every frame with the MR temperature rise, tumor curve MR vs true, ablation zone |
+| `compare_parameters.png` | Member 5: effect of SNR, TE, field strength and motion on precision and accuracy |
+| `compare_table.txt` | all numbers of the parameter comparison |
 
 Notes for Member 5: Dice stays 1.00 even without unwrapping (the dose saturates), so also report
 temperature errors; Dice is undefined when both zones are empty (mild); all configs use `seed: 0`,
@@ -449,9 +522,8 @@ ablation_est = dose_est >= 240
 
 Save `temp_est.npy` and `ablation_est.npy` in `results/<name>/` and replace `stage4_recon`.
 
-**Member 5 (evaluation)** compares `temp_est.npy` with `temp_true.npy`, and `ablation_est.npy` with
-`ablation_true.npy` (RMSE, bias, noise in unheated tissue, Dice). Replace `stage5_eval`.
-The experiment list is in the work-division document.
+**Member 5 (evaluation)** compares `dT_est.npy` with `temp_true.npy`, and `ablation_est.npy` with
+`ablation_true.npy`: see the Member 5 section above (`eval/evaluate.py`).
 
 ## Assumptions to mention in the report
 
@@ -468,6 +540,8 @@ The experiment list is in the work-division document.
 - Simulators: one spin column of 256 isochromats per 2 mm voxel; the Python Bloch simulator
   uses an instantaneous (hard) RF pulse, so the slice profile is not modeled (Koma models it).
 - PRF coefficient: -0.01 ppm/degC (the paper reports -0.009 to -0.01).
+- 1.5 T comparison: SNR proportional to B0 (SNR 25 at 1.5 T vs 50 at 3 T) is an assumption; the
+  1.5 T tissue values are the KomaMRI defaults.
 - No fat or tissue-property changes during coagulation are modeled in the heat equation.
 
 ## Reference

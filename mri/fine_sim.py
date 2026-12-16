@@ -8,7 +8,8 @@ What is different from "analytic" (one pure tissue per 2 mm pixel, image -> FFT)
    3 T) is displaced by 434 Hz / pixel bandwidth (1.5 pixels here) and T2* decays along kx.
 3. Lines are acquired at their own times (groups of `fine_lines_per_segment` lines, each at
    its mid time): temperature and motion change DURING the 3 s image, as in reality.
-4. Tissue values are 3 T values (table below, with sources).
+4. Tissue values for the field strength: 3 T values (table below, with sources) or the
+   KomaMRI 1.5 T values when field_T < 2.25.
 5. The steady-state signal of every tissue comes from the Bloch simulator (bloch_sim.py)
    running the real .seq file on one voxel: RF spoiling is not perfect, and the complex
    steady state has a small tissue-dependent phase (about +1.1 degC equivalent in CSF at
@@ -45,6 +46,28 @@ TISSUES_3T = {
     232: ("DURA",        1.00, 2.569, 0.329, 0.058, 0.0),
     255: ("MARROW",      0.77, 0.500, 0.070, 0.061, 0.0),
 }
+# 1.5 T: the KomaMRI / BrainWeb values (the same numbers as the 2 mm phantom.npz, read from it
+# label by label). Koma gives FAT2 white-matter values; here FAT2 = FAT1, as in the 3 T table.
+TISSUES_1P5T = {
+    23:  ("CSF",         1.00, 2.569, 0.329, 0.058, 0.0),
+    46:  ("GM",          0.86, 0.833, 0.083, 0.069, 0.0),
+    70:  ("WM",          0.77, 0.500, 0.070, 0.061, 0.0),
+    93:  ("FAT1",        1.00, 0.350, 0.070, 0.058, -3.4),
+    116: ("MUSCLE",      1.00, 0.900, 0.047, 0.030, 0.0),
+    139: ("SKIN/MUSCLE", 1.00, 0.569, 0.329, 0.058, 0.0),
+    162: ("SKULL",       0.00, 1.000, 0.001, 0.001, 0.0),
+    185: ("VESSELS",     0.00, 1.000, 0.001, 0.001, 0.0),
+    209: ("FAT2",        1.00, 0.350, 0.070, 0.058, -3.4),
+    232: ("DURA",        1.00, 2.569, 0.329, 0.058, 0.0),
+    255: ("MARROW",      0.77, 0.500, 0.070, 0.061, 0.0),
+}
+
+
+def tissues_for(field_t):
+    """Tissue table for the field strength (3 T table at 2.25 T and above, else 1.5 T)."""
+    return TISSUES_3T if field_t >= 2.25 else TISSUES_1P5T
+
+
 TUMOR_SCALE = (1.15, 1.30, 1.40, 1.30)      # PD, T1, T2, T2* (same assumption as make_phantom.py)
 
 
@@ -119,7 +142,7 @@ class FineScanner:
         self.drift_rate = float(scan.get("b0_drift_hz_per_s", 0.0))
         self.lines_per_seg = int(cfg.get("fine_lines_per_segment", 4))
 
-        obj = fine_object(coarse)
+        obj = fine_object(coarse, tissues=tissues_for(self.b0_t))
         self.obj = obj
         f = obj["factor"]
         self.f = f
